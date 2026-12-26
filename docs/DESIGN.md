@@ -155,7 +155,7 @@ retried until the cursor moves to another window.
 
 ## 10a. Focus border accent overlay
 
-Windows 10/11 apps (especially borderless, Electron, Terminal, and modern custom-rendered windows) frequently ignore DWM window border attributes. Tilework uses a layered, click-through overlay window (`TileworkFocusBorder`) to draw a 3 px accent around the focused tiled window. Eligibility follows the current foreground window and current desktop. Minimized, maximized, fullscreen and untracked windows clear the overlay.
+Windows 10/11 apps (especially borderless, Electron, Terminal, and modern custom-rendered windows) frequently ignore DWM window border attributes. Tilework uses a layered, click-through overlay window (`TileworkFocusBorder`) to draw an accent around the focused tiled window. Its width is the setting `border_width` (1 to 10 px, default 2), also selectable in the tray menu under **Window border** and applied at once. Eligibility follows the current foreground window and current desktop. Minimized, maximized, fullscreen and untracked windows clear the overlay.
 
 The frame follows the focused window's own location, hide and cloak events (hooked for that window's
 process only, to keep the event volume low), so it moves with asynchronous placements and disappears

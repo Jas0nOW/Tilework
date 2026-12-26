@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.2 (beta)
+
+- The frame around the focused window is 2 px instead of 3 px and adjustable: tray menu **Window border** (1, 2, 3, 4 or 6 px) or `border_width` in `config.ini`.
+
 ## 0.4.1 (beta)
 
 - Retry update downloads and release checks when GitHub briefly answers with a server error, which happens right after a release is published.

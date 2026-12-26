@@ -45,7 +45,11 @@ const MENU_INSTALL_UPDATE: usize = 8;
 const MENU_AUTO_UPDATE: usize = 9;
 const MENU_FFM_OFF: usize = 10;
 const MENU_FFM_BASE: usize = 20;
+const MENU_BORDER_BASE: usize = 40;
 const FFM_PRESETS: [u64; 5] = [150, 300, 500, 800, 1200];
+const BORDER_PRESETS: [i32; 5] = [1, 2, 3, 4, 6];
+/// Width the frame is painted with; the window procedure has no access to the settings.
+static BORDER_PX: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(2);
 const ACCENT: u32 = 0x00FF823C; // BGR: a clear blue
 const DWMWA_BORDER_COLOR: DWMWINDOWATTRIBUTE = DWMWINDOWATTRIBUTE(34);
 const COLOR_DEFAULT: u32 = 0xFFFF_FFFF;
@@ -1029,6 +1033,13 @@ impl<P: Win> App<P> {
         match result { Ok(()) => self.cfg = Config::load(), Err(e) => log(&format!("settings update failed: {e}")) }
     }
 
+    /// Makes a changed width visible at once, also on the frame already on screen.
+    fn apply_border_width(&mut self) {
+        BORDER_PX.store(self.cfg.border_width, std::sync::atomic::Ordering::Relaxed);
+        if let Some(r) = self.bordered.and_then(|h| self.p.visible_rect(h))
+            && matches!(self.focus_border.state, OverlayState::Shown(_)) { self.focus_border.show(r, false, true); }
+    }
+
     /// Modal UI (message boxes, the UAC prompt) is returned as a follow-up and shown by the caller
     /// after the app borrow ends: its nested message loop would otherwise queue every event.
     fn menu_command(&mut self, cmd: usize) -> Option<MenuFollowUp> {
@@ -1066,6 +1077,12 @@ impl<P: Win> App<P> {
                     app.cfg.focus_delay_ms = FFM_PRESETS[c - MENU_FFM_BASE];
                     app.reload_saved_settings(Config::update_keys(&[("focus_follows_mouse", "true"), ("focus_delay_ms", &app.cfg.focus_delay_ms.to_string())]));
                     log(&format!("focus follows mouse after {} ms", app.cfg.focus_delay_ms));
+                }
+                c if (MENU_BORDER_BASE..MENU_BORDER_BASE + BORDER_PRESETS.len()).contains(&c) => {
+                    app.cfg.border_width = BORDER_PRESETS[c - MENU_BORDER_BASE];
+                    app.reload_saved_settings(Config::update_keys(&[("border_width", &app.cfg.border_width.to_string())]));
+                    app.apply_border_width();
+                    log(&format!("window border {} px", app.cfg.border_width));
                 }
                 MENU_EXIT => {
                     PostQuitMessage(0);
@@ -1327,11 +1344,22 @@ unsafe fn build_and_track_menu(cfg: &Config, main: HWND, on: bool) -> usize {
             let Ok(menu) = CreatePopupMenu() else { log("could not create tray menu"); return 0; };
             let Ok(focus_menu) = CreatePopupMenu() else { let _ = DestroyMenu(menu); log("could not create focus menu"); return 0; };
             let check = |on: bool| if on { MF_STRING | MF_CHECKED } else { MF_STRING };
+            let mut border = None;
             if let Err(e) = AppendMenuW(focus_menu, check(!cfg.focus_follows_mouse), MENU_FFM_OFF, w!("Off")) { log(&format!("could not append tray menu item: {e}")); }
             for (i, ms) in FFM_PRESETS.iter().enumerate() {
                 let label = wide(&format!("After {ms} ms{}", if *ms == 300 { " (default)" } else { "" }));
                 let on = cfg.focus_follows_mouse && cfg.focus_delay_ms == *ms;
                 if let Err(e) = AppendMenuW(focus_menu, check(on), MENU_FFM_BASE + i, PCWSTR(label.as_ptr())) { log(&format!("could not append tray menu item: {e}")); }
+            }
+            match CreatePopupMenu() {
+                Ok(border_menu) => {
+                    for (i, px) in BORDER_PRESETS.iter().enumerate() {
+                        let label = wide(&format!("{px} px{}", if *px == 2 { " (default)" } else { "" }));
+                        if let Err(e) = AppendMenuW(border_menu, check(cfg.border_width == *px), MENU_BORDER_BASE + i, PCWSTR(label.as_ptr())) { log(&format!("could not append tray menu item: {e}")); }
+                    }
+                    border = Some(border_menu);
+                }
+                Err(e) => log(&format!("could not create border menu: {e}")),
             }
             let label = if on { w!("Turn tiling off for this desktop") } else { w!("Turn tiling on for this desktop") };
             if let Err(e) = AppendMenuW(menu, MF_STRING, MENU_TOGGLE, label) { log(&format!("could not append tray menu item: {e}")); }
@@ -1339,6 +1367,12 @@ unsafe fn build_and_track_menu(cfg: &Config, main: HWND, on: bool) -> usize {
                 // The parent owns the submenu only after a successful append.
                 let _ = DestroyMenu(focus_menu);
                 log(&format!("could not append tray menu item: {e}"));
+            }
+
+            if let Some(border_menu) = border
+                && let Err(e) = AppendMenuW(menu, MF_POPUP, border_menu.0 as usize, w!("Window border")) {
+                    let _ = DestroyMenu(border_menu);
+                    log(&format!("could not append tray menu item: {e}"));
             }
 
             if crate::setup::is_running_installed() {
@@ -1474,7 +1508,7 @@ fn paint_focus_border(hwnd: HWND) {
         let mut rc = RECT::default();
         let _ = GetClientRect(hwnd, &mut rc);
         fill(hdc, &rc, COLOR_KEY);
-        let t = 3;
+        let t = BORDER_PX.load(std::sync::atomic::Ordering::Relaxed);
         for strip in [
             RECT { left: 0, top: 0, right: rc.right, bottom: t },
             RECT { left: 0, top: rc.bottom - t, right: rc.right, bottom: rc.bottom },
@@ -1582,6 +1616,7 @@ pub fn run(filter: Option<String>) {
     if !prepare_snap_recovery() { log("Snap recovery unavailable; Snap setting will be left unchanged"); }
     crate::update::remove_leftover_downloads();
     let cfg = Config::load();
+    BORDER_PX.store(cfg.border_width, std::sync::atomic::Ordering::Relaxed);
     crate::tree::set_min_zone(cfg.min_zone_width, cfg.min_zone_height);
     unsafe {
         // A failure here (exhausted desktop heap or USER handle quota, no interactive desktop)

@@ -4,7 +4,7 @@
 
 Tilework automatically arranges Windows apps into tiles. Drag by the title bar to swap two windows, split one tile, or make a zone along a screen edge. The preview shows the resulting layout before you release.
 
-> **0.4.1 beta.** See the [release verification matrix](docs/RELEASE.md) for tested behavior and open Windows checks.
+> **0.4.2 beta.** See the [release verification matrix](docs/RELEASE.md) for tested behavior and open Windows checks.
 
 ## Try the interactive V3 demo
 
@@ -82,8 +82,9 @@ To roll back, exit Tilework, verify the checksum of the desired version's instal
 | Create a full-length zone | Drag to the screen edge |
 | Resize a divider | Drag a boundary of a tiled window |
 | Change focus-on-hover | Tray menu or `config.ini` |
+| Change the width of the focus frame | Tray menu **Window border** or `border_width` in `config.ini` |
 
-Settings default to focus on hover after 300 ms, minimum tile size 260×160 px, and verbose logging off. Manual settings edits apply on restart. Diagnostic files include `tilework.log` and one rotated backup. See [DESIGN.md](docs/DESIGN.md) for the layout and recovery rules.
+Settings default to focus on hover after 300 ms, minimum tile size 260×160 px, a 2 px focus frame, and verbose logging off. Manual settings edits apply on restart. Diagnostic files include `tilework.log` and one rotated backup. See [DESIGN.md](docs/DESIGN.md) for the layout and recovery rules.
 
 App minimum sizes, foreground restrictions, and ambiguous virtual desktop information can also limit tiling. Verify mixed-DPI monitors, pinned windows, and Explorer recovery before depending on those workflows.
 

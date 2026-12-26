@@ -14,11 +14,13 @@ pub struct Config {
     pub verbose_log: bool,
     /// Look for new releases in the background (at most once a day).
     pub check_updates: bool,
+    /// Width of the accent frame around the focused window (pixels).
+    pub border_width: i32,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Self { focus_follows_mouse: true, focus_delay_ms: 300, min_zone_width: 260, min_zone_height: 160, verbose_log: false, check_updates: true }
+        Self { focus_follows_mouse: true, focus_delay_ms: 300, min_zone_width: 260, min_zone_height: 160, verbose_log: false, check_updates: true, border_width: 2 }
     }
 }
 
@@ -43,6 +45,7 @@ impl Config {
                 "min_zone_height" => if let Ok(n) = v.parse::<i32>() { c.min_zone_height = n.clamp(60, 1000); },
                 "verbose_log" => if let Ok(b) = v.parse() { c.verbose_log = b; },
                 "check_updates" => if let Ok(b) = v.parse() { c.check_updates = b; },
+                "border_width" => if let Ok(n) = v.parse::<i32>() { c.border_width = n.clamp(1, 10); },
                 _ => {}
             }
         }
@@ -61,8 +64,10 @@ impl Config {
              # Include window titles in the log.\n\
              verbose_log={}\n\
              # Check GitHub for a new release shortly after start and then once a day.\n\
-             check_updates={}\n",
-            self.focus_follows_mouse, self.focus_delay_ms, self.min_zone_width, self.min_zone_height, self.verbose_log, self.check_updates
+             check_updates={}\n\
+             # Width of the frame around the focused window, 1 to 10 (pixels).\n\
+             border_width={}\n",
+            self.focus_follows_mouse, self.focus_delay_ms, self.min_zone_width, self.min_zone_height, self.verbose_log, self.check_updates, self.border_width
         )
     }
 
@@ -365,7 +370,7 @@ mod tests {
 
     #[test]
     fn a_saved_config_reads_back_the_same() {
-        let c = Config { focus_follows_mouse: false, focus_delay_ms: 800, min_zone_width: 300, min_zone_height: 200, verbose_log: true, check_updates: false };
+        let c = Config { focus_follows_mouse: false, focus_delay_ms: 800, min_zone_width: 300, min_zone_height: 200, verbose_log: true, check_updates: false, border_width: 4 };
         assert_eq!(Config::parse(&c.to_text()), c);
     }
 
@@ -375,6 +380,15 @@ mod tests {
         assert_eq!(c.focus_delay_ms, 5000);
         assert_eq!(c.min_zone_width, 80);
         assert!(c.focus_follows_mouse);
+    }
+
+    #[test]
+    fn the_border_width_defaults_to_2_and_stays_in_range() {
+        assert_eq!(Config::default().border_width, 2);
+        assert_eq!(Config::parse("focus_delay_ms=300\n").border_width, 2, "an older file without the key");
+        assert_eq!(Config::parse("border_width=0\n").border_width, 1);
+        assert_eq!(Config::parse("border_width=99\n").border_width, 10);
+        assert_eq!(Config::parse("border_width=thick\n").border_width, 2);
     }
 
     #[test]
@@ -390,7 +404,7 @@ mod tests {
     #[test]
     fn save_atomically_replaces_an_existing_config() {
         let path = test_file("atomic-overwrite");
-        let config = Config { focus_follows_mouse: false, focus_delay_ms: 900, min_zone_width: 320, min_zone_height: 220, verbose_log: false, check_updates: true };
+        let config = Config { focus_follows_mouse: false, focus_delay_ms: 900, min_zone_width: 320, min_zone_height: 220, verbose_log: false, check_updates: true, border_width: 3 };
         std::fs::write(&path, "old contents").unwrap();
         save_to_path(&path, &config.to_text()).unwrap();
         assert_eq!(Config::parse(&std::fs::read_to_string(&path).unwrap()), config);
