@@ -1,5 +1,17 @@
 # Tilework release verification
 
+## 0.4.2 (2026-12-27)
+
+Release decision: **BETA**, published as the latest release on GitHub.
+
+| Area | Result | Evidence |
+|---|---|---|
+| Rust tests, Clippy and release build | PASS | 128 locked tests passed, 2 live tests ignored. Clippy passed with warnings denied. |
+| Installer lifecycle in a fresh Windows VM | PASS | Workflow run 52024736598 for tag v0.4.2 with installer_qa enabled. |
+| Draft attachments | PASS | Setup and Portable SHA-256 values matched SHA256SUMS.txt. BUILDINFO.txt named the tagged commit 8aa74bd. |
+| Focus frame at 2 px | PASS | Seen by the maintainer on Windows 11 with a local build of the same change. |
+| Tray menu widths, one-click update from 0.4.1 | NOT TESTED | No run recorded before publication. |
+
 ## 0.4.x (2026-11-19)
 
 Release decision: **BETA**, published as the latest release on GitHub.
