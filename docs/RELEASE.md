@@ -1,5 +1,17 @@
 # Tilework release verification
 
+## 0.5.1 (2026-12-27)
+
+Release decision: **BETA**, published as the latest release on GitHub. Installer-only fix for silent runs from an elevated process.
+
+| Area | Result | Evidence |
+|---|---|---|
+| Rust tests, Clippy and release build | PASS | Workflow run 52096313633 for tag v0.5.1. |
+| Installer lifecycle in a fresh Windows VM, standard user and elevated silent | PASS | Same run with installer_qa enabled. |
+| Draft attachments | PASS | Setup and Portable SHA-256 values matched SHA256SUMS.txt. BUILDINFO.txt named the tagged commit d4c2984. |
+| One-click update from 0.5.0 | NOT TESTED | Left to the maintainer's installed copy. |
+| winget | SUBMITTED | microsoft/winget-pkgs pull request 518653, switched from 0.5.0, whose setup failed validation in an elevated run. |
+
 ## 0.5.0 (2026-12-27)
 
 Release decision: **BETA**, published as the latest release on GitHub.
