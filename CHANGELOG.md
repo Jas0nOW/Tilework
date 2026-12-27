@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.2 (beta)
+
+- Fix Tilework not starting on a Windows without the Microsoft Visual C++ runtime ("VCRUNTIME140.dll was not found"). The runtime is now built into the program.
+
 ## 0.5.1 (beta)
 
 - Fix silent installation from an administrator process, for example by package managers such as winget. Setup still refuses to be run by hand as administrator, and never starts Tilework with administrator rights.

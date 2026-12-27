@@ -31,6 +31,12 @@ jobs:
       - run: cargo test --locked
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo build --locked --release
+      - name: The program must not need the Visual C++ runtime
+        shell: pwsh
+        run: |
+          $text = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes("$PWD/target/release/tilework.exe"))
+          $found = [regex]::Matches($text, '(?i)(vcruntime|msvcp)[0-9_]+\.dll').Value | Sort-Object -Unique
+          if ($found) { throw "tilework.exe needs $found, which a clean Windows does not have." }
       - name: Prepare release files
         shell: pwsh
         env:
