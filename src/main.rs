@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 mod app;
 mod config;
+mod hotkeys;
 mod platform;
 pub mod setup;
 mod tree;
@@ -124,9 +125,10 @@ fn dump() {
     let mut ignored = Vec::new();
     let cur = p.current_desktop();
     for h in p.all_top_level().into_iter().rev() {
-        if cur != 0 && p.is_manageable(h, cur) && !p.is_fullscreen(h) {
+        if cur != 0 && p.is_manageable(h, cur) && !p.is_fullscreen(h) && !cfg.excluded.iter().any(|e| e.eq_ignore_ascii_case(&p.exe_name(h))) {
             let (key, area) = p.surface_of(h);
             let e = trees.entry(key).or_insert_with(|| (Tree::new(), area));
+            e.0.dpi = platform::Win::monitor_dpi(&p, key.monitor);
             e.0.add(h, area, None);
         } else if unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(platform::hwnd_of(h)).as_bool() } && !p.title(h).is_empty() {
             ignored.push(h);

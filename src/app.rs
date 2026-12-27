@@ -1,10 +1,19 @@
 //! The tiling manager: reacts to window events, keeps one tree per surface (virtual desktop x
 //! monitor), applies the layout and handles drag & drop with a live preview.
 
+mod commands;
+mod memory;
+mod settings_ui;
+#[cfg(test)]
+mod feature_tests;
+
 use crate::config::Config;
+use crate::hotkeys::{Action, Status};
+use commands::{menu_text, program_name, Target};
+use memory::Memory;
 use crate::platform::{hwnd_of, id_of, managed_snap, prepare_snap_recovery, restore_owned_snap, Platform, SurfaceKey, Win};
 use std::time::{Duration, Instant};
-use crate::tree::{zone_at, DropZone, Edge, Hwnd, Rect, Tree};
+use crate::tree::{scaled, zone_at, DropZone, Edge, Hwnd, Rect, Tree};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
@@ -15,7 +24,7 @@ use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DwmSetWindowAttribute
 use windows::Win32::Graphics::Gdi::{BeginPaint, CreateBitmap, DeleteObject, EndPaint, FillRect, GetStockObject, RedrawWindow, SetDCBrushColor, DC_BRUSH, RDW_INVALIDATE, RDW_UPDATENOW, HBRUSH, HDC, PAINTSTRUCT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, RegisterHotKey, MOD_NOREPEAT, MOD_WIN, VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2};
 use windows::Win32::UI::Shell::{ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -33,10 +42,8 @@ const TIMER_DRAG: usize = 2;
 const TIMER_POLL: usize = 3;
 const TIMER_HOVER: usize = 4;
 const TIMER_UPDATE: usize = 5;
-const HOTKEY_TOGGLE: i32 = 1;
 const MENU_TOGGLE: usize = 1;
 const MENU_EXIT: usize = 2;
-const MENU_OPEN_CONFIG: usize = 3;
 const MENU_AUTOSTART: usize = 4;
 const MENU_CHECK_UPDATE: usize = 5;
 const MENU_RESTART_ADMIN: usize = 6;
@@ -46,10 +53,19 @@ const MENU_AUTO_UPDATE: usize = 9;
 const MENU_FFM_OFF: usize = 10;
 const MENU_FFM_BASE: usize = 20;
 const MENU_BORDER_BASE: usize = 40;
+const MENU_EXCLUDE: usize = 60;
+const MENU_FLOAT: usize = 61;
+const MENU_EQUALISE: usize = 62;
+const MENU_SETTINGS: usize = 63;
+const MENU_UNEXCLUDE_BASE: usize = 100;
+/// More exceptions than this are edited in the settings file.
+const MENU_UNEXCLUDE_LIMIT: usize = 40;
 const FFM_PRESETS: [u64; 5] = [150, 300, 500, 800, 1200];
 const BORDER_PRESETS: [i32; 5] = [1, 2, 3, 4, 6];
 /// Width the frame is painted with; the window procedure has no access to the settings.
 static BORDER_PX: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(2);
+/// Line width of the drag preview, scaled to the monitor under the cursor.
+static PREVIEW_PX: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(3);
 const ACCENT: u32 = 0x00FF823C; // BGR: a clear blue
 const DWMWA_BORDER_COLOR: DWMWINDOWATTRIBUTE = DWMWINDOWATTRIBUTE(34);
 const COLOR_DEFAULT: u32 = 0xFFFF_FFFF;
@@ -162,6 +178,26 @@ pub struct App<P: Win = Platform> {
     follow_pid: u32,
     follow_hooks: Vec<HWINEVENTHOOK>,
     main: HWND,
+    /// The settings file; `None` when Windows gives no app-data folder.
+    config_path: Option<std::path::PathBuf>,
+    /// Windows the user floated with the shortcut or the tray menu.
+    user_floating: HashSet<Hwnd>,
+    /// Where each tiled window was before Tilework placed it.
+    original: HashMap<Hwnd, Rect>,
+    /// The last program window that had the focus; the tray menu acts on it.
+    last_app: Option<Hwnd>,
+    /// The window the open tray menu is about.
+    menu_target: Option<Target>,
+    hotkey_status: [Status; crate::hotkeys::COUNT],
+    /// Where windows stood, to give returning ones their place again.
+    memory: Memory,
+    idents: HashMap<Hwnd, String>,
+    /// When a window was tiled for the first time; only a newcomer moves to make sizes fit.
+    added_at: HashMap<Hwnd, Instant>,
+    /// Newcomers that fit nowhere; they float until there is room.
+    yielded: HashSet<Hwnd>,
+    /// Text of the last tray notification.
+    notice: Option<String>,
     filter: Option<String>,
     icon_on: HICON,
     icon_off: HICON,
@@ -385,6 +421,9 @@ impl<P: Win> App<P> {
             self.sync_snap();
             self.update_tray();
         }
+        // Changes made by dragging or resizing, before anything is removed. A forced pass follows a
+        // display change or re-enabling, where the trees are not an arrangement anybody made.
+        if !force_all { self.remember_layout(); }
         let tops = self.p.all_top_level();
         let ghosts: HashSet<_> = tops.iter().copied().filter(|h| self.p.is_ghost(*h, cur)).collect();
         let gone_ghosts: HashSet<_> = ghosts.intersection(&self.ghost_seen).copied().collect();
@@ -414,6 +453,7 @@ impl<P: Win> App<P> {
                 let tracked = self.surfaces.values().any(|s| s.tree.contains(h));
                 live.contains(&h) && ((tracked && (self.p.is_minimized(h) || self.p.is_maximized(h) || self.p.is_fullscreen(h) || self.reserved.contains(&h)))
                     || tracked && self.ghost_seen.contains(&h) || self.managed(h, cur) && !self.p.is_fullscreen(h))
+                    && !self.is_ignored(h)
             })
             .map(|h| (h, self.p.surface_of(h)))
             .filter(|&(_, (k, _))| self.desktop_on(k.desktop))
@@ -433,7 +473,8 @@ impl<P: Win> App<P> {
             dirty.extend(self.surfaces.keys().copied());
         }
         let minima = self.tree_minima();
-        for s in self.surfaces.values_mut() {
+        for (key, s) in self.surfaces.iter_mut() {
+            s.tree.dpi = self.p.monitor_dpi(key.monitor);
             s.tree.mins = minima.clone();
             s.tree.skipped = tops.iter().copied().filter(|h| self.p.is_minimized(*h)).collect();
         }
@@ -456,21 +497,46 @@ impl<P: Win> App<P> {
         let paused: HashSet<Hwnd> = self.surfaces.iter().filter(|(k, _)| self.disabled.contains(&k.desktop)).flat_map(|(_, s)| s.tree.leaves()).collect();
         self.placed.retain(|h, _| current.contains_key(h) || paused.contains(h));
         self.floating.retain(|h| current.contains_key(h));
+        self.user_floating.retain(|h| tops.contains(h));
+        self.original.retain(|h, _| tops.contains(h));
+        self.idents.retain(|h, _| tops.contains(h));
+        self.added_at.retain(|h, _| tops.contains(h));
+        self.yielded.retain(|h| tops.contains(h));
 
-        // New windows, in z-order from back to front.
-        let order: Vec<Hwnd> = tops.iter().rev().copied().filter(|h| current.contains_key(h)).collect();
+        // New windows: those with a remembered place first, then in z-order from back to front.
+        let mut order: Vec<Hwnd> = tops.iter().rev().copied().filter(|h| current.contains_key(h)).collect();
+        for &h in &order { self.identity(h); }
+        order.sort_by_cached_key(|h| {
+            let (key, area) = current[h];
+            !self.memory.knows(key.desktop, area, *h, &self.idents[h])
+        });
         for h in order {
             let (key, area) = current[&h];
             if self.surface_containing(h).is_some() {
                 continue;
             }
             let focused = self.last_tracked_focus;
+            let dpi = self.p.monitor_dpi(key.monitor);
+            if self.yielded.contains(&h) {
+                let mut trial = self.surfaces.get(&key).map_or_else(Tree::new, |s| s.tree.clone());
+                trial.dpi = dpi;
+                trial.mins = minima.clone();
+                if !trial.add(h, area, focused) || trial.violations(area) > 0 { continue; }
+                self.yielded.remove(&h);
+            }
+            let ident = self.identity(h);
             let info = if self.cfg.verbose_log { format!("{h:x} {} ({})", clean_text(&self.p.title(h), 40), self.p.exe_name(h)) } else { format!("{h:x}") };
+            if !self.p.is_maximized(h) && !self.p.is_minimized(h) && let Some(rect) = self.p.visible_rect(h) {
+                self.original.entry(h).or_insert(rect);
+            }
             let s = self.surfaces.entry(key).or_insert_with(|| Surface { tree: Tree::new(), area });
             s.area = area;
+            s.tree.dpi = dpi;
             s.tree.mins = minima.clone();
             s.tree.skipped = tops.iter().copied().filter(|h| self.p.is_minimized(*h)).collect();
-            if s.tree.add(h, area, focused) {
+            let returned = self.memory.rejoin(key.desktop, area, &mut s.tree, h, &ident);
+            if !returned { self.added_at.insert(h, Instant::now()); }
+            if returned || s.tree.add(h, area, focused) {
                 dirty.insert(key);
                 self.floating.remove(&h);
                 log(&format!("added {info}"));
@@ -479,6 +545,7 @@ impl<P: Win> App<P> {
             }
         }
         self.surfaces.retain(|_, s| !s.tree.is_empty());
+        self.remember_layout();
         // Everything on the shown desktop is verified, so a desktop switch repairs what the
         // system moved while the windows were hidden.
         let keys: Vec<SurfaceKey> = self.surfaces.keys().copied().filter(|k| dirty.contains(k) || k.desktop == cur).collect();
@@ -558,8 +625,8 @@ impl<P: Win> App<P> {
         if learned {
             let minima = self.tree_minima();
             for s in self.surfaces.values_mut() { s.tree.mins = minima.clone(); }
+            self.settle_newcomer(key);
             if let Some(s) = self.surfaces.get_mut(&key) {
-                s.tree.reseat(s.area);
                 // Place changed targets only; never sample a window twice in this poll.
                 for (h, r) in s.tree.layout(s.area) {
                     if self.placed.get(&h).is_some_and(|p| p.target == r) || self.reserved.contains(&h) || self.p.is_minimized(h) || self.p.is_hung(h) { continue; }
@@ -603,6 +670,7 @@ impl<P: Win> App<P> {
     fn refresh_focus(&mut self) {
         let h = self.p.foreground_window();
         self.observe_foreground(h);
+        if h != 0 && self.shown != 0 && (self.is_tracked_here(h) || self.p.is_manageable(h, self.shown)) { self.last_app = Some(h); }
         let tracked = h != 0 && self.shown != 0 && self.current_desktop() == self.shown && self.desktop_on(self.shown) && self.is_tracked_here(h);
         // Followed even while maximized or minimized, so that restoring it brings the border back.
         self.follow(if tracked { h } else { 0 });
@@ -709,6 +777,10 @@ impl<P: Win> App<P> {
     fn poll_tick(&mut self) {
         if !TRAY_ADDED.with(Cell::get) { self.add_tray(true); }
         self.p.reconnect_shell(false);
+        if settings_ui::take_pending_register() {
+            self.register_hotkeys();
+            settings_ui::sync(self);
+        }
         self.poll_drag_release();
         if self.drag.is_none() { self.reconcile(false); }
     }
@@ -731,10 +803,12 @@ impl<P: Win> App<P> {
             let (key, area) = self.p.surface_of(h);
             if key.desktop == 0 { continue; }
             surface.area = area;
+            surface.tree.dpi = self.p.monitor_dpi(key.monitor);
             if let Some(existing) = self.surfaces.get_mut(&key) {
                 for h in surface.tree.leaves() { existing.tree.add(h, area, None); }
             } else { self.surfaces.insert(key, surface); }
         }
+        self.arrange_as_remembered();
         self.reconcile(true);
     }
 
@@ -755,14 +829,14 @@ impl<P: Win> App<P> {
     }
 
     /// Outer screen edge the cursor is at (if any): dropping there creates a full-length zone.
-    fn edge_at(area: Rect, cx: i32, cy: i32) -> Option<DropZone> {
+    fn edge_at(area: Rect, cx: i32, cy: i32, edge_px: i32) -> Option<DropZone> {
         let cands = [
             (cx - area.x, DropZone::Left),
             (area.right() - 1 - cx, DropZone::Right),
             (cy - area.y, DropZone::Top),
             (area.bottom() - 1 - cy, DropZone::Bottom),
         ];
-        cands.into_iter().filter(|(d, _)| *d < EDGE_PX).min_by_key(|(d, _)| *d).map(|(_, z)| z)
+        cands.into_iter().filter(|(d, _)| *d < edge_px).min_by_key(|(d, _)| *d).map(|(_, z)| z)
     }
 
     fn drag_tick(&mut self) -> Option<Rect> {
@@ -855,6 +929,7 @@ impl<P: Win> App<P> {
                     (None, _) => {
                         if let Some(area) = drop_area {
                             let mut tree = Tree::new();
+                            tree.dpi = self.p.monitor_dpi(key.monitor);
                             tree.add(h, area, None);
                             self.surfaces.insert(key, Surface { tree, area });
                         }
@@ -913,7 +988,7 @@ impl<P: Win> App<P> {
                 self.hover = None;
                 return;
             }
-            if self.hover_ready(under, fg, Instant::now()) { self.focus_window(under); }
+            if self.hover_ready(under, fg, Instant::now()) { self.p.focus(under); }
         }
     }
 
@@ -939,15 +1014,6 @@ impl<P: Win> App<P> {
         }
     }
 
-    fn focus_window(&self, h: Hwnd) -> bool {
-        unsafe {
-            use windows::Win32::UI::Input::KeyboardAndMouse::{SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEINPUT, MOUSEEVENTF_MOVE};
-            let input = INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi: MOUSEINPUT { dwFlags: MOUSEEVENTF_MOVE, ..Default::default() } } };
-            if SendInput(&[input], std::mem::size_of::<INPUT>() as i32) != 1 { return false; }
-            SetForegroundWindow(hwnd_of(h)).as_bool()
-        }
-    }
-
     // ---------- overlay & tray ----------
 
     /// Shows the complete layout that a drop would produce: every window as a thin frame, the
@@ -963,6 +1029,8 @@ impl<P: Win> App<P> {
                 true
             }
         });
+        let dpi = self.drag.as_ref().and_then(|d| d.target).map(|t| self.p.monitor_dpi(t.0.monitor)).unwrap_or(96);
+        PREVIEW_PX.store(scaled(3, dpi), std::sync::atomic::Ordering::Relaxed);
         // A new target re-asserts the topmost position; an unchanged preview costs nothing.
         self.overlay.show(area, changed, changed);
     }
@@ -974,9 +1042,18 @@ impl<P: Win> App<P> {
     /// Frames the focused window. Unchanged geometry costs no call; only a new target is raised.
     fn show_focus_border(&mut self, h: Hwnd, raise: bool) {
         match self.p.visible_rect(h) {
-            Some(r) => self.focus_border.show(r, raise, false),
+            Some(r) => {
+                let width = self.border_px_for(h);
+                let repaint = BORDER_PX.swap(width, std::sync::atomic::Ordering::Relaxed) != width;
+                self.focus_border.show(r, raise, repaint);
+            }
             None => self.focus_border.hide(),
         }
+    }
+
+    /// The frame width is set for 100 % scaling and grows with the monitor.
+    fn border_px_for(&self, h: Hwnd) -> i32 {
+        scaled(self.cfg.border_width, self.p.monitor_dpi(self.p.monitor_of(h).0))
     }
 
     fn hide_focus_border(&mut self) {
@@ -1029,14 +1106,11 @@ impl<P: Win> App<P> {
         if added && retry { log("tray icon added after retry"); }
     }
 
-    fn reload_saved_settings(&mut self, result: std::io::Result<()>) {
-        match result { Ok(()) => self.cfg = Config::load(), Err(e) => log(&format!("settings update failed: {e}")) }
-    }
-
     /// Makes a changed width visible at once, also on the frame already on screen.
     fn apply_border_width(&mut self) {
-        BORDER_PX.store(self.cfg.border_width, std::sync::atomic::Ordering::Relaxed);
-        if let Some(r) = self.bordered.and_then(|h| self.p.visible_rect(h))
+        let Some(h) = self.bordered else { return };
+        BORDER_PX.store(self.border_px_for(h), std::sync::atomic::Ordering::Relaxed);
+        if let Some(r) = self.p.visible_rect(h)
             && matches!(self.focus_border.state, OverlayState::Shown(_)) { self.focus_border.show(r, false, true); }
     }
 
@@ -1048,8 +1122,8 @@ impl<P: Win> App<P> {
             match cmd {
                 MENU_TOGGLE => app.toggle(),
                 MENU_AUTOSTART => {
-                    let enabled = !crate::setup::is_autostart_enabled();
-                    match crate::setup::set_autostart(enabled) {
+                    let enabled = app.p.autostart() != Some(true);
+                    match app.p.set_autostart(enabled) {
                         Ok(()) => log(if enabled { "autostart entry registered" } else { "autostart entry removed" }),
                         Err(e) => {
                             log(&e);
@@ -1061,28 +1135,39 @@ impl<P: Win> App<P> {
                 MENU_INSTALL_UPDATE => install_available_update(app.main),
                 MENU_AUTO_UPDATE => {
                     app.cfg.check_updates = !app.cfg.check_updates;
-                    app.reload_saved_settings(Config::update_keys(&[("check_updates", if app.cfg.check_updates { "true" } else { "false" })]));
+                    app.save_settings(&[("check_updates", if app.cfg.check_updates { "true" } else { "false" })]);
                 }
                 MENU_RESTART_ADMIN => return Some(MenuFollowUp::RestartAsAdministrator(app.filter.clone())),
-                MENU_OPEN_CONFIG => {
-                    app.cfg.ensure_exists();
-                    return Config::path().map(MenuFollowUp::OpenConfig);
-                }
                 MENU_FFM_OFF => {
                     app.cfg.focus_follows_mouse = false;
-                    app.reload_saved_settings(Config::update_keys(&[("focus_follows_mouse", "false")]));
+                    app.save_settings(&[("focus_follows_mouse", "false")]);
                 }
                 c if (MENU_FFM_BASE..MENU_FFM_BASE + FFM_PRESETS.len()).contains(&c) => {
                     app.cfg.focus_follows_mouse = true;
                     app.cfg.focus_delay_ms = FFM_PRESETS[c - MENU_FFM_BASE];
-                    app.reload_saved_settings(Config::update_keys(&[("focus_follows_mouse", "true"), ("focus_delay_ms", &app.cfg.focus_delay_ms.to_string())]));
+                    app.save_settings(&[("focus_follows_mouse", "true"), ("focus_delay_ms", &app.cfg.focus_delay_ms.to_string())]);
                     log(&format!("focus follows mouse after {} ms", app.cfg.focus_delay_ms));
                 }
                 c if (MENU_BORDER_BASE..MENU_BORDER_BASE + BORDER_PRESETS.len()).contains(&c) => {
                     app.cfg.border_width = BORDER_PRESETS[c - MENU_BORDER_BASE];
-                    app.reload_saved_settings(Config::update_keys(&[("border_width", &app.cfg.border_width.to_string())]));
+                    app.save_settings(&[("border_width", &app.cfg.border_width.to_string())]);
                     app.apply_border_width();
                     log(&format!("window border {} px", app.cfg.border_width));
+                }
+                MENU_EXCLUDE => if let Some(target) = app.menu_target.take() {
+                    app.set_excluded(&target.exe, !target.excluded);
+                    // The window the user was in comes back to the front.
+                    app.p.focus(target.hwnd);
+                    app.refresh_focus();
+                },
+                MENU_FLOAT => if let Some(target) = app.menu_target.take() {
+                    app.p.focus(target.hwnd);
+                    app.toggle_float(target.hwnd);
+                },
+                MENU_EQUALISE => app.equalise(),
+                MENU_SETTINGS => return Some(MenuFollowUp::Settings),
+                c if (MENU_UNEXCLUDE_BASE..MENU_UNEXCLUDE_BASE + MENU_UNEXCLUDE_LIMIT).contains(&c) => {
+                    if let Some(exe) = app.cfg.excluded.get(c - MENU_UNEXCLUDE_BASE).cloned() { app.set_excluded(&exe, false); }
                 }
                 MENU_EXIT => {
                     PostQuitMessage(0);
@@ -1090,11 +1175,14 @@ impl<P: Win> App<P> {
                 _ => {}
             }
         }
+        // An open settings window follows what was changed in the menu.
+        settings_ui::sync(app);
         None
     }
 
     fn shutdown(&mut self) {
         restore_owned_snap();
+        self.unregister_hotkeys();
         self.cancel_drag();
         if let Some(b) = self.bordered.take() {
             self.set_border(b, COLOR_DEFAULT);
@@ -1256,31 +1344,29 @@ Cancel: not now."), Some(tag), MB_YESNOCANCEL | MB_ICONINFORMATION)
     }
 }
 
-fn open_config(path: &std::path::Path) {
-    let path = wide(&path.to_string_lossy());
-    unsafe {
-        if windows::Win32::UI::Shell::IsUserAnAdmin().as_bool() {
-            let _ = MessageBoxW(None, PCWSTR(path.as_ptr()), w!("Settings path (edit from a non-elevated editor)"), MB_OK);
-        } else {
-            ShellExecuteW(None, w!("open"), PCWSTR(path.as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
-        }
-    }
-}
-
+/// Work that must run after the app borrow ends.
 enum MenuFollowUp {
-    OpenConfig(std::path::PathBuf),
-    AutostartError(String),
+    Settings,
     RestartAsAdministrator(Option<String>),
+    AutostartError(String),
 }
 
 fn show_menu() {
     if MENU_OPEN.with(|m| m.replace(true)) { return; }
-    let snapshot = APP.with(|a| a.try_borrow().ok().and_then(|g| g.as_ref().map(|app| (app.cfg.clone(), app.main, app.desktop_on(app.shown)))));
-    if let Some((cfg, main, on)) = snapshot {
-        let cmd = unsafe { build_and_track_menu(&cfg, main, on) };
+    let snapshot = APP.with(|a| a.try_borrow_mut().ok().and_then(|mut g| g.as_mut().map(|app| {
+        app.menu_target = app.menu_target();
+        MenuSnapshot {
+            cfg: app.cfg.clone(), main: app.main, on: app.desktop_on(app.shown), target: app.menu_target.clone(),
+            toggle_keys: app.hotkey_text(Action::ToggleTiling), equalise_keys: app.hotkey_text(Action::Equalise),
+            float_keys: app.hotkey_text(Action::ToggleFloat), shortcut_problem: app.hotkey_problems(),
+        }
+    })));
+    if let Some(snapshot) = snapshot {
+        let main = snapshot.main;
+        let cmd = unsafe { build_and_track_menu(&snapshot) };
         let action = APP.with(|a| a.try_borrow_mut().ok().and_then(|mut g| g.as_mut().and_then(|app| app.menu_command(cmd))));
         match action {
-            Some(MenuFollowUp::OpenConfig(path)) => open_config(&path),
+            Some(MenuFollowUp::Settings) => settings_ui::open(),
             Some(MenuFollowUp::AutostartError(e)) => unsafe {
                 let message = wide(&e);
                 MessageBoxW(Some(main), PCWSTR(message.as_ptr()), w!("Tilework Autostart"), MB_OK | MB_ICONERROR);
@@ -1339,7 +1425,45 @@ fn quote_arg(arg: &str) -> String {
     out
 }
 
-unsafe fn build_and_track_menu(cfg: &Config, main: HWND, on: bool) -> usize {
+/// What the tray menu shows, copied out so the app is free while the menu is open.
+struct MenuSnapshot {
+    cfg: Config,
+    main: HWND,
+    on: bool,
+    target: Option<Target>,
+    toggle_keys: Option<String>,
+    equalise_keys: Option<String>,
+    float_keys: Option<String>,
+    shortcut_problem: bool,
+}
+
+fn with_keys(label: &str, keys: &Option<String>) -> String {
+    match keys { Some(keys) => format!("{label}\t{keys}"), None => label.to_string() }
+}
+
+/// Entries for the program and layout actions as (command, text, checked).
+fn action_entries(s: &MenuSnapshot) -> Vec<(usize, String, bool)> {
+    let mut entries = Vec::new();
+    if let Some(t) = &s.target {
+        let name = menu_text(program_name(&t.exe));
+        if t.excluded {
+            entries.push((MENU_EXCLUDE, format!("Tile {name} again"), false));
+        } else {
+            entries.push((MENU_EXCLUDE, format!("Don't tile {name}"), false));
+            if s.on { entries.push((MENU_FLOAT, with_keys(&format!("Let this {name} window float"), &s.float_keys), t.floating)); }
+        }
+    }
+    if s.on { entries.push((MENU_EQUALISE, with_keys("Make all tiles equal", &s.equalise_keys), false)); }
+    entries
+}
+
+unsafe fn append(menu: HMENU, flags: MENU_ITEM_FLAGS, id: usize, label: &str) {
+    let label = wide(label);
+    if let Err(e) = unsafe { AppendMenuW(menu, flags, id, PCWSTR(label.as_ptr())) } { log(&format!("could not append tray menu item: {e}")); }
+}
+
+unsafe fn build_and_track_menu(snapshot: &MenuSnapshot) -> usize {
+        let (cfg, main, on) = (&snapshot.cfg, snapshot.main, snapshot.on);
         unsafe {
             let Ok(menu) = CreatePopupMenu() else { log("could not create tray menu"); return 0; };
             let Ok(focus_menu) = CreatePopupMenu() else { let _ = DestroyMenu(menu); log("could not create focus menu"); return 0; };
@@ -1361,8 +1485,24 @@ unsafe fn build_and_track_menu(cfg: &Config, main: HWND, on: bool) -> usize {
                 }
                 Err(e) => log(&format!("could not create border menu: {e}")),
             }
-            let label = if on { w!("Turn tiling off for this desktop") } else { w!("Turn tiling on for this desktop") };
-            if let Err(e) = AppendMenuW(menu, MF_STRING, MENU_TOGGLE, label) { log(&format!("could not append tray menu item: {e}")); }
+            let label = if on { "Turn tiling off for this desktop" } else { "Turn tiling on for this desktop" };
+            append(menu, MF_STRING, MENU_TOGGLE, &with_keys(label, &snapshot.toggle_keys));
+            for (id, label, checked) in action_entries(snapshot) { append(menu, check(checked), id, &label); }
+            if !cfg.excluded.is_empty() {
+                match CreatePopupMenu() {
+                    Ok(list) => {
+                        for (i, exe) in cfg.excluded.iter().take(MENU_UNEXCLUDE_LIMIT).enumerate() {
+                            append(list, MF_STRING, MENU_UNEXCLUDE_BASE + i, &format!("Tile {} again", menu_text(program_name(exe))));
+                        }
+                        if let Err(e) = AppendMenuW(menu, MF_POPUP, list.0 as usize, w!("Programs that are not tiled")) {
+                            let _ = DestroyMenu(list);
+                            log(&format!("could not append tray menu item: {e}"));
+                        }
+                    }
+                    Err(e) => log(&format!("could not create the exceptions menu: {e}")),
+                }
+            }
+            if let Err(e) = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()) { log(&format!("could not append tray menu item: {e}")); }
             if let Err(e) = AppendMenuW(menu, MF_POPUP, focus_menu.0 as usize, w!("Focus follows mouse")) {
                 // The parent owns the submenu only after a successful append.
                 let _ = DestroyMenu(focus_menu);
@@ -1395,7 +1535,7 @@ unsafe fn build_and_track_menu(cfg: &Config, main: HWND, on: bool) -> usize {
                 log(&format!("could not append tray menu item: {e}"));
             }
 
-            if let Err(e) = AppendMenuW(menu, MF_STRING, MENU_OPEN_CONFIG, w!("Open settings file")) { log(&format!("could not append tray menu item: {e}")); }
+            append(menu, MF_STRING, MENU_SETTINGS, if snapshot.shortcut_problem { "Settings... (some shortcuts are not working)" } else { "Settings..." });
             if crate::platform::self_elevated() {
                 if let Err(e) = AppendMenuW(menu, MF_STRING | MF_GRAYED, MENU_ADMIN_INFO, w!("Running as administrator")) { log(&format!("could not append tray menu item: {e}")); }
             } else if let Err(e) = AppendMenuW(menu, MF_STRING, MENU_RESTART_ADMIN, w!("Restart as administrator")) {
@@ -1472,7 +1612,7 @@ fn paint_overlay(hwnd: HWND) {
                 if *highlight {
                     fill(hdc, &inner, ACCENT);
                 }
-                let t = 3;
+                let t = PREVIEW_PX.load(std::sync::atomic::Ordering::Relaxed);
                 let line = if *highlight { 0x00FFFFFF } else { 0x00E0E0E0 };
                 for strip in [
                     RECT { bottom: inner.top + t, ..inner },
@@ -1556,7 +1696,7 @@ fn dispatch<P: Win>(app: &mut App<P>, event: PendingEvent) -> bool {
         },
         WM_DISPLAYCHANGE => app.refresh_surfaces(),
         WM_SETTINGCHANGE if wp == SPI_SETWORKAREA.0 as usize => app.refresh_surfaces(),
-        WM_HOTKEY if wp == HOTKEY_TOGGLE as usize => app.toggle(),
+        WM_HOTKEY if Action::from_id(wp).is_some() => app.run_action(Action::from_id(wp).expect("checked")),
         WM_TRAY if lp as u32 == WM_LBUTTONUP => app.toggle(),
         WM_TRAY if lp as u32 == NIN_BALLOONUSERCLICK => install_available_update(app.main),
         WM_UPDATE_NOTE => if let Some((title, text)) = crate::update::take_note() { app.show_balloon(&title, &text); },
@@ -1615,6 +1755,7 @@ fn main_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
 pub fn run(filter: Option<String>) {
     if !prepare_snap_recovery() { log("Snap recovery unavailable; Snap setting will be left unchanged"); }
     crate::update::remove_leftover_downloads();
+    let config_path = Config::path();
     let cfg = Config::load();
     BORDER_PX.store(cfg.border_width, std::sync::atomic::Ordering::Relaxed);
     crate::tree::set_min_zone(cfg.min_zone_width, cfg.min_zone_height);
@@ -1671,7 +1812,8 @@ pub fn run(filter: Option<String>) {
         .unwrap_or_else(|e| { log(&format!("could not create the focus border window: {e}")); HWND::default() });
         let _ = SetLayeredWindowAttributes(focus_border,COLORREF(COLOR_KEY), 0, LWA_COLORKEY);
 
-        let platform = Platform::new();
+        let mut platform = Platform::new();
+        platform.hotkey_window = main;
         let taskbar_created = RegisterWindowMessageW(w!("TaskbarCreated"));
         if taskbar_created == 0 { log("could not register TaskbarCreated message"); }
         else if ChangeWindowMessageFilterEx(main, taskbar_created, MSGFLT_ALLOW, None).is_err() {
@@ -1682,8 +1824,12 @@ pub fn run(filter: Option<String>) {
             log("could not allow tray callbacks through the elevated message filter");
         }
         TASKBAR_CREATED.with(|id| id.set(taskbar_created));
-        let app = App {
+        let mut app = App {
             p: platform,
+            config_path,
+            user_floating: HashSet::new(), original: HashMap::new(), last_app: None, menu_target: None,
+            hotkey_status: [Status::Off; crate::hotkeys::COUNT],
+            memory: Memory::default(), idents: HashMap::new(), added_at: HashMap::new(), yielded: HashSet::new(), notice: None,
             disabled: HashSet::new(),
             cfg,
             hover: None,
@@ -1711,6 +1857,11 @@ pub fn run(filter: Option<String>) {
             icon_off: make_icon(false),
         };
         app.add_tray(false);
+        app.load_layout();
+        app.register_hotkeys();
+        if app.hotkey_problems() {
+            app.notify_user("Tilework", "Some keyboard shortcuts are not working. Right-click the Tilework icon and open Settings.");
+        }
         APP.with(|a| *a.borrow_mut() = Some(app));
 
         // foreground, move/size start+end, minimise start+end, destroy, show, cloak, uncloak
@@ -1719,9 +1870,6 @@ pub fn run(filter: Option<String>) {
             let hook = SetWinEventHook(ev, ev, None, Some(win_event_proc), 0, 0, 0);
             if hook.is_invalid() { log(&format!("could not register window hook {ev:x}")); }
             else { hooks.push(hook); }
-        }
-        if RegisterHotKey(Some(main), HOTKEY_TOGGLE, MOD_WIN | MOD_NOREPEAT, 'Y' as u32).is_err() {
-            log("could not register Win+Y");
         }
         set_timer(main, TIMER_POLL, 1500);
         set_timer(main, TIMER_HOVER, 50);
@@ -1740,11 +1888,13 @@ pub fn run(filter: Option<String>) {
                 if result < 0 { log("GetMessageW failed"); }
                 break;
             }
+            // The settings window gets dialog keyboard navigation (Tab, arrows, Esc).
+            if settings_ui::dialog_message(&msg) { continue; }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
         for hook in hooks { let _ = UnhookWinEvent(hook); }
-        let _ = windows::Win32::UI::Input::KeyboardAndMouse::UnregisterHotKey(Some(main), HOTKEY_TOGGLE);
+        settings_ui::close();
         for timer in [TIMER_RECONCILE, TIMER_DRAG, TIMER_POLL, TIMER_HOVER, TIMER_UPDATE] { let _ = KillTimer(Some(main), timer); }
         APP.with(|a| { if let Some(mut app) = a.borrow_mut().take() {
             app.shutdown();
@@ -1796,7 +1946,7 @@ fn update_drag(d: &mut Drag, visible: Option<Rect>, cursor: Option<(SurfaceKey, 
     let candidate: DropTarget = match surfaces.get(&key) {
         Some(s) => {
             let layout = s.tree.layout(area);
-            if let Some(side) = App::<Platform>::edge_at(area, cx, cy) {
+            if let Some(side) = App::<Platform>::edge_at(area, cx, cy, scaled(EDGE_PX, s.tree.dpi)) {
                 (key, None, side)
             } else if key != d.key && layout.is_empty() {
                 // Every tile of that monitor is minimized: it looks empty, so the window fills it.
@@ -2073,17 +2223,25 @@ mod tests {
 #[cfg(test)]
 mod scenarios {
     use super::*;
+    use crate::hotkeys::Binding;
 
     #[derive(Clone)]
-    struct Window {
-        rect: Rect, minimum: (i32, i32), maximized: bool, minimized: bool,
-        fullscreen: bool, hung: bool, styled: bool, desktop: u128, ignores: bool, hidden: bool,
+    pub(super) struct Window {
+        pub(super) rect: Rect, pub(super) minimum: (i32, i32), pub(super) maximized: bool, pub(super) minimized: bool,
+        pub(super) fullscreen: bool, pub(super) hung: bool, pub(super) styled: bool, pub(super) desktop: u128, pub(super) ignores: bool, pub(super) hidden: bool,
+        pub(super) exe: &'static str,
     }
-    struct FakeWin {
-        windows: RefCell<HashMap<Hwnd, Window>>,
-        area: Cell<Rect>, desktop: Cell<u128>, desktop_queries: Cell<usize>, requests: RefCell<Vec<(Hwnd, Rect)>>, cursor: Cell<(i32, i32)>,
-        foreground: Cell<Hwnd>,
-        dpi: Cell<u32>,
+    pub(super) struct FakeWin {
+        pub(super) windows: RefCell<HashMap<Hwnd, Window>>,
+        pub(super) area: Cell<Rect>, pub(super) desktop: Cell<u128>, pub(super) desktop_queries: Cell<usize>, pub(super) requests: RefCell<Vec<(Hwnd, Rect)>>, pub(super) cursor: Cell<(i32, i32)>,
+        pub(super) foreground: Cell<Hwnd>,
+        pub(super) dpi: Cell<u32>,
+        /// Explicit monitors as (handle, work area, DPI); empty means `area` plus a copy to its right.
+        pub(super) screens: RefCell<Vec<(isize, Rect, u32)>>,
+        /// Hotkeys registered right now, and combinations "Windows" refuses.
+        pub(super) registered: RefCell<HashMap<i32, Binding>>,
+        pub(super) refused: RefCell<Vec<Binding>>,
+        pub(super) autostart: Cell<Option<bool>>,
     }
     impl Win for FakeWin {
         fn visible_rect(&self, h: Hwnd) -> Option<Rect> { self.windows.borrow().get(&h).map(|w| w.rect) }
@@ -2101,40 +2259,61 @@ mod scenarios {
         }
         fn desktop_id(&self, h: Hwnd) -> u128 { self.windows.borrow()[&h].desktop }
         fn all_top_level(&self) -> Vec<Hwnd> { let mut v: Vec<_> = self.windows.borrow().keys().copied().collect(); v.sort(); v }
-        fn monitor_of(&self, h: Hwnd) -> (isize, Rect) { self.fake_monitor(self.windows.borrow()[&h].rect.x) }
-        fn is_manageable(&self, h: Hwnd, _: u128) -> bool { let w = &self.windows.borrow()[&h]; w.styled && !w.minimized }
+        fn monitor_of(&self, h: Hwnd) -> (isize, Rect) { let r = self.windows.borrow()[&h].rect; self.fake_monitor(r.x + r.w / 2, r.y + r.h / 2, r.x) }
+        fn monitor_dpi(&self, monitor: isize) -> u32 { self.screens.borrow().iter().find(|s| s.0 == monitor).map_or(96, |s| s.2) }
+        fn identity(&self, h: Hwnd) -> String { self.windows.borrow().get(&h).map(|w| w.exe.to_string()).unwrap_or_default() }
+        fn focus(&self, h: Hwnd) -> bool { self.foreground.set(h); true }
+        fn autostart(&self) -> Option<bool> { self.autostart.get() }
+        fn set_autostart(&self, on: bool) -> Result<(), String> {
+            if self.autostart.get().is_none() { return Err("not installed".into()); }
+            self.autostart.set(Some(on));
+            Ok(())
+        }
+        fn register_hotkey(&self, id: i32, binding: Binding) -> bool {
+            if self.refused.borrow().contains(&binding) || self.registered.borrow().values().any(|b| *b == binding) { return false; }
+            self.registered.borrow_mut().insert(id, binding);
+            true
+        }
+        fn unregister_hotkey(&self, id: i32) { self.registered.borrow_mut().remove(&id); }
+        fn is_manageable(&self, h: Hwnd, _: u128) -> bool { self.windows.borrow().get(&h).is_some_and(|w| w.styled && !w.minimized) }
         fn is_visible(&self, h: Hwnd, _: u128) -> bool { !self.windows.borrow()[&h].hidden }
         fn title(&self, _: Hwnd) -> String { "test".into() }
-        fn exe_name(&self, _: Hwnd) -> String { "test.exe".into() }
+        fn exe_name(&self, h: Hwnd) -> String { self.windows.borrow()[&h].exe.into() }
         fn class_name(&self, _: Hwnd) -> String { "test".into() }
         fn current_desktop(&self) -> u128 { self.desktop_queries.set(self.desktop_queries.get() + 1); self.desktop.get() }
         fn invalidate_desktop(&self) {}
         fn cursor_position(&self) -> Option<(i32, i32)> { Some(self.cursor.get()) }
         fn cursor_surface(&self, desktop: u128) -> Option<(SurfaceKey, Rect, i32, i32)> {
             let (x, y) = self.cursor.get();
-            let (monitor, area) = self.fake_monitor(x);
+            let (monitor, area) = self.fake_monitor(x, y, x);
             Some((SurfaceKey { desktop, monitor }, area, x, y))
         }
         fn foreground_window(&self) -> Hwnd { self.foreground.get() }
         fn dpi(&self, _: Hwnd) -> u32 { self.dpi.get() }
     }
     impl FakeWin {
-        fn fake_monitor(&self, x: i32) -> (isize, Rect) {
+        /// The monitor containing the point, else the nearest one, like `MONITOR_DEFAULTTONEAREST`.
+        fn fake_monitor(&self, px: i32, py: i32, x: i32) -> (isize, Rect) {
+            let distance = |r: Rect| (r.x - px).max(px - r.right() + 1).max(0) + (r.y - py).max(py - r.bottom() + 1).max(0);
+            if let Some(s) = self.screens.borrow().iter().min_by_key(|s| distance(s.1)) { return (s.0, s.1); }
             let primary = self.area.get();
             if x < primary.right() { (1, primary) }
             else { (2, Rect { x: primary.right(), ..primary }) }
         }
     }
-    fn app() -> (App<FakeWin>, SurfaceKey) {
+    pub(super) fn window(rect: Rect) -> Window {
+        Window { rect, minimum: (0, 0), maximized: false, minimized: false, fullscreen: false, hung: false, styled: true, desktop: 1, ignores: false, hidden: false, exe: "test.exe" }
+    }
+    pub(super) fn app() -> (App<FakeWin>, SurfaceKey) {
         let area = Rect::new(0, 0, 1920, 1080);
         let mut windows = HashMap::new();
-        for h in [1, 2] { windows.insert(h, Window { rect: Rect::new(50, 50, 1000, 700), minimum: (0, 0), maximized: false, minimized: false, fullscreen: false, hung: false, styled: true, desktop: 1, ignores: false, hidden: false }); }
-        let p = FakeWin { windows: RefCell::new(windows), area: Cell::new(area), desktop: Cell::new(1), desktop_queries: Cell::new(0), requests: RefCell::new(Vec::new()), cursor: Cell::new((0, 0)), foreground: Cell::new(0), dpi: Cell::new(96) };
+        for h in [1, 2] { windows.insert(h, window(Rect::new(50, 50, 1000, 700))); }
+        let p = FakeWin { windows: RefCell::new(windows), area: Cell::new(area), desktop: Cell::new(1), desktop_queries: Cell::new(0), requests: RefCell::new(Vec::new()), cursor: Cell::new((0, 0)), foreground: Cell::new(0), dpi: Cell::new(96), screens: RefCell::new(Vec::new()), registered: RefCell::new(HashMap::new()), refused: RefCell::new(Vec::new()), autostart: Cell::new(None) };
         let (drag, surfaces, _) = super::tests::drag_fixture();
         let key = drag.key;
-        (App { p, disabled: HashSet::new(), cfg: Config::default(), hover: None, hover_attempted: None, hover_foreground: None, hover_attempt_position: None, ghost_seen: HashSet::new(), reserved: HashSet::new(), shown: 1, desktop_error_logged: false, dispatch_desktop: Cell::new(None), dispatching: false, mins: HashMap::new(), placed: HashMap::new(), monitor_moves: HashMap::new(), floating: HashSet::new(), surfaces, last_tracked_focus: None, bordered: None, border_original: HashMap::new(), taskbar_created: 0, drag: None, overlay: Overlay::new(HWND::default()), focus_border: Overlay::new(HWND::default()), followed: 0, follow_pid: 0, follow_hooks: Vec::new(), main: HWND::default(), filter: None, icon_on: HICON::default(), icon_off: HICON::default() }, key)
+        (App { p, disabled: HashSet::new(), cfg: Config::default(), hover: None, hover_attempted: None, hover_foreground: None, hover_attempt_position: None, ghost_seen: HashSet::new(), reserved: HashSet::new(), shown: 1, desktop_error_logged: false, dispatch_desktop: Cell::new(None), dispatching: false, mins: HashMap::new(), placed: HashMap::new(), monitor_moves: HashMap::new(), floating: HashSet::new(), surfaces, last_tracked_focus: None, bordered: None, border_original: HashMap::new(), taskbar_created: 0, drag: None, overlay: Overlay::new(HWND::default()), focus_border: Overlay::new(HWND::default()), followed: 0, follow_pid: 0, follow_hooks: Vec::new(), main: HWND::default(), config_path: None, user_floating: HashSet::new(), original: HashMap::new(), last_app: None, menu_target: None, hotkey_status: [Status::Off; crate::hotkeys::COUNT], memory: Default::default(), idents: HashMap::new(), added_at: HashMap::new(), yielded: HashSet::new(), notice: None, filter: None, icon_on: HICON::default(), icon_off: HICON::default() }, key)
     }
-    fn poll(app: &mut App<FakeWin>, key: SurfaceKey) {
+    pub(super) fn poll(app: &mut App<FakeWin>, key: SurfaceKey) {
         for p in app.placed.values_mut() { p.requested = Instant::now() - Duration::from_secs(1); }
         app.apply(key, false);
     }
@@ -2329,7 +2508,7 @@ mod scenarios {
         assert_eq!(a.drag.as_ref().unwrap().hwnd, 1);
         let second = PENDING.with(|p| p.borrow_mut().pop_front().unwrap()); dispatch(&mut a, second);
         assert!(a.drag.is_some());
-        queue_pending(WM_HOTKEY, WPARAM(HOTKEY_TOGGLE as usize), LPARAM(0));
+        queue_pending(WM_HOTKEY, WPARAM(Action::ToggleTiling.id() as usize), LPARAM(0));
         queue_pending(WM_TRAY, WPARAM(0), LPARAM(WM_LBUTTONUP as isize));
         let events = PENDING.with(|p| std::mem::take(&mut *p.borrow_mut()));
         for e in events { dispatch(&mut a, e); }
@@ -2338,7 +2517,7 @@ mod scenarios {
     #[test]
     fn empty_desktop_toggle_and_unrelated_setting_notification() {
         let (mut a, _) = app(); a.p.windows.borrow_mut().clear();
-        dispatch(&mut a, PendingEvent { msg: WM_HOTKEY, wp: HOTKEY_TOGGLE as usize, lp: 0 });
+        dispatch(&mut a, PendingEvent { msg: WM_HOTKEY, wp: Action::ToggleTiling.id() as usize, lp: 0 });
         assert!(a.disabled.contains(&1));
         assert!(!dispatch(&mut a, PendingEvent { msg: WM_SETTINGCHANGE, wp: 0, lp: 0 }));
     }
@@ -2491,7 +2670,7 @@ mod scenarios {
     fn a_monitor_whose_tiles_are_all_minimized_accepts_a_drop_like_an_empty_one() {
         let (mut a, home) = app(); a.apply(home, false);
         // Window 3 lives alone on the second monitor and is minimized there.
-        a.p.windows.borrow_mut().insert(3, Window { rect: Rect::new(2000, 50, 800, 600), minimum: (0, 0), maximized: false, minimized: false, fullscreen: false, hung: false, styled: true, desktop: 1, ignores: false, hidden: false });
+        a.p.windows.borrow_mut().insert(3, window(Rect::new(2000, 50, 800, 600)));
         a.reconcile(false);
         let second = SurfaceKey { monitor: 2, ..home };
         assert!(a.surfaces[&second].tree.contains(3));

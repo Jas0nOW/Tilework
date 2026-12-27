@@ -115,6 +115,8 @@ pub struct Tree {
     pub mins: HashMap<Hwnd, (i32, i32)>,
     /// Leaves temporarily omitted from layout without changing their positions or weights.
     pub skipped: HashSet<Hwnd>,
+    /// Scale of the monitor (96 = 100 %; 0 counts as 96). The smallest zone grows with it.
+    pub dpi: u32,
 }
 
 /// Where an automatically placed window goes.
@@ -129,7 +131,7 @@ enum Cand {
 
 impl Tree {
     pub fn new() -> Self {
-        Self { root: None, mins: HashMap::new(), skipped: HashSet::new() }
+        Self { root: None, mins: HashMap::new(), skipped: HashSet::new(), dpi: 96 }
     }
 
     /// Number of windows whose zone is smaller than allowed.
@@ -138,9 +140,27 @@ impl Tree {
             .iter()
             .filter(|(h, r)| {
                 let (mw, mh) = self.mins.get(h).copied().unwrap_or((0, 0));
-                r.w < min_w().max(mw) || r.h < min_h().max(mh)
+                r.w < scaled(min_w(), self.dpi).max(mw) || r.h < scaled(min_h(), self.dpi).max(mh)
             })
             .count()
+    }
+
+    pub fn from_root(root: Node) -> Self {
+        Self { root: Some(root), ..Self::new() }
+    }
+
+    pub fn root(&self) -> Option<&Node> {
+        self.root.as_ref()
+    }
+
+    /// Same windows in the same zones with the same sizes.
+    pub fn same_zones(&self, other: &Tree) -> bool {
+        self.root == other.root
+    }
+
+    /// Takes over the zones of `other`, keeping what was measured for this monitor.
+    pub fn take_zones(&mut self, other: Tree) {
+        self.root = other.root;
     }
 
     pub fn is_empty(&self) -> bool {
@@ -335,49 +355,40 @@ impl Tree {
         }
     }
 
-    /// Move only violating windows, retaining the existing tree whenever that improves it.
-    pub fn reseat(&mut self, area: Rect) -> bool {
-        let mut changed = false;
-        loop {
-            let before = self.violations(area);
-            if before == 0 { break; }
-            let leaves = self.leaves();
-            let violating: Vec<_> = self.layout(area).into_iter().filter_map(|(h, r)| {
-                let (w, height) = leaf_min(&self.mins, h);
-                (r.w < w || r.h < height).then_some(h)
-            }).collect();
-            let mut best: Option<(usize, usize, Tree)> = None;
-            let mut consider = |candidate: Tree| {
-                let violations = candidate.violations(area);
-                let preserved = match (&self.root, &candidate.root) {
-                    (Some(original), Some(new)) => preserved_manual_subtrees(original, new),
-                    _ => 0,
-                };
-                if violations < before && best.as_ref().is_none_or(|(n, p, _)| violations < *n || violations == *n && preserved > *p) {
-                    best = Some((violations, preserved, candidate));
-                }
-            };
-            for h in violating {
-                let mut base = self.clone();
-                base.remove(h);
-                for target in leaves.iter().copied().filter(|&target| target != h) {
-                    for side in [DropZone::Right, DropZone::Bottom, DropZone::Left, DropZone::Top] {
-                        let mut candidate = base.clone();
-                        candidate.insert(h, target, side);
-                        consider(candidate);
-                    }
-                }
-                for side in [DropZone::Right, DropZone::Bottom, DropZone::Left, DropZone::Top] {
-                    let mut candidate = base.clone();
-                    candidate.insert_edge(h, side);
-                    consider(candidate);
-                }
-            }
-            let Some((_, _, candidate)) = best else { break };
-            *self = candidate;
-            changed = true;
+    /// Makes minimum sizes fit by moving only the newest window; all others keep their relative
+    /// order. Sizes already adapt in `layout`, so this is needed only when they cannot.
+    pub fn reseat(&mut self, area: Rect, newest: Hwnd) -> bool {
+        let before = self.violations(area);
+        if before == 0 || !self.contains(newest) { return false; }
+        let mut base = self.clone();
+        base.remove(newest);
+        let mut candidates = Vec::new();
+        for side in [DropZone::Right, DropZone::Bottom] {
+            let mut candidate = base.clone();
+            candidate.insert_edge(newest, side);
+            candidates.push(candidate);
         }
-        changed
+        for target in base.leaves().into_iter().rev() {
+            for side in [DropZone::Right, DropZone::Bottom, DropZone::Left, DropZone::Top] {
+                let mut candidate = base.clone();
+                candidate.insert(newest, target, side);
+                candidates.push(candidate);
+            }
+        }
+        let mut best: Option<(usize, usize, Tree)> = None;
+        for candidate in candidates {
+            let violations = candidate.violations(area);
+            let preserved = match (&self.root, &candidate.root) {
+                (Some(original), Some(new)) => preserved_manual_subtrees(original, new),
+                _ => 0,
+            };
+            if candidate.depth() <= MAX_DEPTH && violations < before && best.as_ref().is_none_or(|(n, p, _)| violations < *n || violations == *n && preserved > *p) {
+                best = Some((violations, preserved, candidate));
+            }
+        }
+        let Some((_, _, candidate)) = best else { return false };
+        *self = candidate;
+        true
     }
 
     /// Adds a window as a new full-length zone along one outer edge of the screen.
@@ -503,7 +514,7 @@ impl Tree {
     pub fn layout(&self, area: Rect) -> Vec<(Hwnd, Rect)> {
         let mut out = Vec::new();
         if let Some(n) = self.root.as_ref().and_then(|n| visible_node(n, &self.skipped)) {
-            layout_node(&n, area, &mut out, &self.mins);
+            layout_node(&n, area, &mut out, &self.mins, self.dpi);
         }
         out
     }
@@ -529,13 +540,19 @@ impl Tree {
     /// is part of) to a new coordinate. Returns false for outer edges without a divider.
     pub fn set_edge(&mut self, area: Rect, h: Hwnd, edge: Edge, coordinate: i32) -> bool {
         match &mut self.root {
-            Some(root) => matches!(set_edge_node(root, area, h, edge, coordinate, &self.mins, &self.skipped), EdgeState::Done),
+            Some(root) => matches!(set_edge_node(root, area, h, edge, coordinate, &self.mins, &self.skipped, self.dpi), EdgeState::Done),
             None => false,
         }
     }
 
+    /// Puts window `new` where window `old` is (used to exchange windows between monitors).
+    pub fn replace(&mut self, old: Hwnd, new: Hwnd) -> bool {
+        if !self.contains(old) || self.contains(new) { return false; }
+        if let Some(root) = &mut self.root { swap_ids(root, old, new); }
+        true
+    }
+
     /// Makes all zones of every container equal again.
-    #[cfg(test)]
     pub fn equalize(&mut self) {
         if let Some(root) = &mut self.root {
             equalize_node(root);
@@ -692,7 +709,6 @@ fn swap_ids(n: &mut Node, a: Hwnd, b: Hwnd) {
     }
 }
 
-#[cfg(test)]
 fn equalize_node(n: &mut Node) {
     if let Node::Container { children, weights, auto, .. } = n {
         *weights = equal(children.len());
@@ -703,17 +719,23 @@ fn equalize_node(n: &mut Node) {
 
 type Mins = HashMap<Hwnd, (i32, i32)>;
 
-fn leaf_min(mins: &Mins, h: Hwnd) -> (i32, i32) {
+/// Converts a length given for 100 % scaling into physical pixels of a monitor.
+pub fn scaled(px: i32, dpi: u32) -> i32 {
+    if dpi == 0 { return px; }
+    ((i64::from(px) * i64::from(dpi) + 48) / 96) as i32
+}
+
+fn leaf_min(mins: &Mins, h: Hwnd, dpi: u32) -> (i32, i32) {
     let (mw, mh) = mins.get(&h).copied().unwrap_or((0, 0));
-    (min_w().max(mw), min_h().max(mh))
+    (scaled(min_w(), dpi).max(mw), scaled(min_h(), dpi).max(mh))
 }
 
 /// Smallest (width, height) a node needs so that no window inside is squeezed below its minimum.
-fn min_size(n: &Node, mins: &Mins) -> (i32, i32) {
+fn min_size(n: &Node, mins: &Mins, dpi: u32) -> (i32, i32) {
     match n {
-        Node::Leaf(h) => leaf_min(mins, *h),
+        Node::Leaf(h) => leaf_min(mins, *h, dpi),
         Node::Container { orient, children, .. } => {
-            let ms: Vec<(i32, i32)> = children.iter().map(|c| min_size(c, mins)).collect();
+            let ms: Vec<(i32, i32)> = children.iter().map(|c| min_size(c, mins, dpi)).collect();
             match orient {
                 Orientation::Horizontal => (ms.iter().fold(0_i32, |sum, m| sum.saturating_add(m.0)), ms.iter().map(|m| m.1).max().unwrap_or(0)),
                 Orientation::Vertical => (ms.iter().map(|m| m.0).max().unwrap_or(0), ms.iter().fold(0_i32, |sum, m| sum.saturating_add(m.1))),
@@ -764,9 +786,9 @@ fn zone_sizes(weights: &[f64], mins: &[i32], total: i32) -> Vec<i32> {
     sizes
 }
 
-fn child_rects(orient: Orientation, children: &[Node], weights: &[f64], r: Rect, mins: &Mins) -> Vec<Rect> {
+fn child_rects(orient: Orientation, children: &[Node], weights: &[f64], r: Rect, mins: &Mins, dpi: u32) -> Vec<Rect> {
     let total = if orient == Orientation::Horizontal { r.w } else { r.h };
-    let axis_mins: Vec<i32> = children.iter().map(|c| { let m = min_size(c, mins); if orient == Orientation::Horizontal { m.0 } else { m.1 } }).collect();
+    let axis_mins: Vec<i32> = children.iter().map(|c| { let m = min_size(c, mins, dpi); if orient == Orientation::Horizontal { m.0 } else { m.1 } }).collect();
     let mut pos = 0;
     zone_sizes(weights, &axis_mins, total)
         .into_iter()
@@ -778,12 +800,12 @@ fn child_rects(orient: Orientation, children: &[Node], weights: &[f64], r: Rect,
         .collect()
 }
 
-fn layout_node(n: &Node, r: Rect, out: &mut Vec<(Hwnd, Rect)>, mins: &Mins) {
+fn layout_node(n: &Node, r: Rect, out: &mut Vec<(Hwnd, Rect)>, mins: &Mins, dpi: u32) {
     match n {
         Node::Leaf(h) => out.push((*h, r)),
         Node::Container { orient, children, weights, .. } => {
-            for (c, cr) in children.iter().zip(child_rects(*orient, children, weights, r, mins)) {
-                layout_node(c, cr, out, mins);
+            for (c, cr) in children.iter().zip(child_rects(*orient, children, weights, r, mins, dpi)) {
+                layout_node(c, cr, out, mins, dpi);
             }
         }
     }
@@ -796,7 +818,8 @@ enum EdgeState {
     Done,
 }
 
-fn set_edge_node(n: &mut Node, r: Rect, h: Hwnd, edge: Edge, coord: i32, mins: &Mins, skipped: &HashSet<Hwnd>) -> EdgeState {
+#[allow(clippy::too_many_arguments)] // recursion state of one divider move
+fn set_edge_node(n: &mut Node, r: Rect, h: Hwnd, edge: Edge, coord: i32, mins: &Mins, skipped: &HashSet<Hwnd>, dpi: u32) -> EdgeState {
     match n {
         Node::Leaf(id) => {
             if *id == h { EdgeState::Pending } else { EdgeState::NotHere }
@@ -806,9 +829,9 @@ fn set_edge_node(n: &mut Node, r: Rect, h: Hwnd, edge: Edge, coord: i32, mins: &
                 .filter_map(|(i, child)| visible_node(child, skipped).map(|child| (i, child)))
                 .unzip();
             let visible_weights: Vec<_> = indices.iter().map(|&i| weights[i]).collect();
-            let rects = child_rects(*orient, &visible, &visible_weights, r, mins);
+            let rects = child_rects(*orient, &visible, &visible_weights, r, mins, dpi);
             for (i, &child) in indices.iter().enumerate() {
-                match set_edge_node(&mut children[child], rects[i], h, edge, coord, mins, skipped) {
+                match set_edge_node(&mut children[child], rects[i], h, edge, coord, mins, skipped, dpi) {
                     EdgeState::NotHere => continue,
                     EdgeState::Done => return EdgeState::Done,
                     EdgeState::Pending => {
@@ -825,7 +848,7 @@ fn set_edge_node(n: &mut Node, r: Rect, h: Hwnd, edge: Edge, coord: i32, mins: &
                         let start = if horizontal_edge { rects[d].x } else { rects[d].y };
                         let pair = if horizontal_edge { rects[d].w + rects[d + 1].w } else { rects[d].h + rects[d + 1].h };
                         let axis_min = |child: &Node| {
-                            let (w, h) = min_size(child, mins);
+                            let (w, h) = min_size(child, mins, dpi);
                             if horizontal_edge { w } else { h }
                         };
                         let left_min = axis_min(&visible[d]);
@@ -1026,6 +1049,7 @@ mod tests {
                 }),
                 mins: HashMap::new(),
                 skipped: HashSet::new(),
+                dpi: 96,
             };
             for id in 1..=17 { t.mins.insert(id, (260 + (seed * id as i32 * 137) % 1000, 160 + (seed * id as i32 * 91) % 500)); }
             let best = (1..=16).flat_map(|id| [DropZone::Right, DropZone::Bottom, DropZone::Left, DropZone::Top].map(|zone| (id, zone)))
@@ -1052,6 +1076,7 @@ mod tests {
             }),
             mins: HashMap::new(),
             skipped: HashSet::new(),
+            dpi: 96,
         };
         t.mins.insert(5, (3000, 3000));
         assert!(t.add(5, SCREEN, Some(4)));
@@ -1072,17 +1097,16 @@ mod tests {
     }
 
     #[test]
-    fn reseat_improves_violations_using_rows_and_preserves_windows() {
+    fn reseat_moves_only_the_newest_window() {
         let mut t = three_column_tree();
-        for id in 1..=3 { t.mins.insert(id, (1100, 300)); }
+        for id in 1..=2 { t.mins.insert(id, (900, 300)); }
         assert!(t.violations(SCREEN) > 0);
-        assert!(t.reseat(SCREEN));
+        assert!(t.reseat(SCREEN, 3));
         assert_eq!(t.violations(SCREEN), 0);
+        assert!(rect(&t, 1).x < rect(&t, 2).x, "the old windows stay side by side");
         let mut leaves = t.leaves();
         leaves.sort();
         assert_eq!(leaves, vec![1, 2, 3]);
-        for id in 1..=3 { assert!(rect(&t, id).w >= 1100); }
-        assert!(!t.reseat(SCREEN));
     }
 
     #[test]
@@ -1091,9 +1115,9 @@ mod tests {
         t.insert(4, 1, DropZone::Bottom);
         assert!(t.set_edge(SCREEN, 1, Edge::Bottom, 400));
         let before_ratio = rect(&t, 1).h as f64 / rect(&t, 4).h as f64;
-        t.mins.insert(3, (1500, 300));
+        t.mins.insert(2, (1500, 300));
         assert!(t.violations(SCREEN) > 0);
-        assert!(t.reseat(SCREEN));
+        assert!(t.reseat(SCREEN, 3));
         assert_eq!(t.violations(SCREEN), 0);
         let after_ratio = rect(&t, 1).h as f64 / rect(&t, 4).h as f64;
         assert!((before_ratio - after_ratio).abs() < 0.01);
@@ -1104,7 +1128,7 @@ mod tests {
         let mut t = three_column_tree();
         for id in 1..=3 { t.mins.insert(id, (3000, 2000)); }
         let original = t.layout(SCREEN);
-        assert!(!t.reseat(SCREEN));
+        assert!(!t.reseat(SCREEN, 3));
         assert_eq!(t.layout(SCREEN), original);
     }
 

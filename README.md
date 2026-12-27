@@ -77,14 +77,20 @@ To roll back, exit Tilework, verify the checksum of the desired version's instal
 | Action | Control |
 |---|---|
 | Pause or resume for this desktop | Tray icon or `Win + Y` |
+| Keep a program out of the tiles | Tray menu **Don't tile <program>** |
+| Float or tile the current window | `Ctrl + Alt + Win + F` |
+| Make all tiles equal | Tray menu **Make all tiles equal** or `Ctrl + Alt + Win + E` |
+| Go to the neighbouring window | `Ctrl + Alt + Win + arrow` |
+| Swap with the neighbouring window | `Ctrl + Shift + Win + arrow` |
 | Swap tiles | Drag the title bar to the centre of another tile |
 | Split one tile | Drag to the edge of another tile |
 | Create a full-length zone | Drag to the screen edge |
 | Resize a divider | Drag a boundary of a tiled window |
-| Change focus-on-hover | Tray menu or `config.ini` |
-| Change the width of the focus frame | Tray menu **Window border** or `border_width` in `config.ini` |
+| Change settings and shortcuts | Tray menu **Settings...** |
 
-Settings default to focus on hover after 300 ms, minimum tile size 260×160 px, a 2 px focus frame, and verbose logging off. Manual settings edits apply on restart. Diagnostic files include `tilework.log` and one rotated backup. See [DESIGN.md](docs/DESIGN.md) for the layout and recovery rules.
+The settings window has three pages: **General** (focus on hover, frame width, smallest tile size, update check, window titles in the log, start with Windows), **Not tiled** (the programs you excluded) and **Shortcuts** (change, clear or reset every key combination). Changes apply at once. A combination that Windows or another program already uses is shown there as not working.
+
+Settings default to focus on hover after 300 ms, minimum tile size 260×160 px, a 2 px focus frame, and verbose logging off. They are stored in `config.ini`; edits made in that file by hand apply when the settings window is opened or Tilework restarts. Diagnostic files include `tilework.log` and one rotated backup. See [DESIGN.md](docs/DESIGN.md) for the layout and recovery rules.
 
 App minimum sizes, foreground restrictions, and ambiguous virtual desktop information can also limit tiling. Verify mixed-DPI monitors, pinned windows, and Explorer recovery before depending on those workflows.
 

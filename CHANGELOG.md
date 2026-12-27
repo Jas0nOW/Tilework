@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- One settings window (tray menu **Settings...**) replaces "Open settings file": general settings, programs that are not tiled and keyboard shortcuts, applied without a restart.
+- Keep programs out of the tiles (**Don't tile <program>** in the tray menu) and float single windows with a shortcut.
+- **Make all tiles equal** in the tray menu and as a shortcut.
+- Move the focus and swap windows with the keyboard, also across monitors. Every shortcut can be changed; combinations that do not work are shown.
+- Fix windows changing places when a new window opens or after a restart or update. Older windows keep their positions; the layout is remembered.
+- Better handling of several monitors: tile floor and frame width follow the monitor's scale, and windows return to their places after a monitor is plugged in again.
+
 ## 0.4.2 (beta)
 
 - The frame around the focused window is 2 px instead of 3 px and adjustable: tray menu **Window border** (1, 2, 3, 4 or 6 px) or `border_width` in `config.ini`.

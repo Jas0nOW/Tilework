@@ -1,5 +1,6 @@
 //! Thin Windows layer: inspecting windows, monitors and virtual desktops, moving windows.
 
+use crate::hotkeys::Binding;
 use crate::tree::Rect;
 use std::ffi::c_void;
 use std::cell::Cell;
@@ -33,6 +34,18 @@ pub trait Win {
     fn foreground_window(&self) -> isize;
     fn resize_intent(&self, _h: isize) -> Option<bool> { None }
     fn dpi(&self, _h: isize) -> u32 { 96 }
+    /// Effective DPI of a monitor (96 = 100 % scaling).
+    fn monitor_dpi(&self, _monitor: isize) -> u32 { 96 }
+    /// Tells the process behind a window handle apart from a later one that reuses the handle.
+    fn identity(&self, _h: isize) -> String { String::new() }
+    /// Gives the window the keyboard focus. Windows may refuse.
+    fn focus(&self, _h: isize) -> bool { false }
+    /// Whether Windows starts Tilework at sign-in; `None` when this copy is not installed.
+    fn autostart(&self) -> Option<bool> { None }
+    fn set_autostart(&self, _on: bool) -> Result<(), String> { Err("autostart is not available".into()) }
+    /// Registers a global shortcut; false when Windows or another program owns it.
+    fn register_hotkey(&self, _id: i32, _binding: Binding) -> bool { false }
+    fn unregister_hotkey(&self, _id: i32) {}
     fn move_size_active(&self, _h: isize) -> Option<bool> { None }
     fn is_maximized(&self, h: isize) -> bool;
     fn is_minimized(&self, h: isize) -> bool;
@@ -79,11 +92,26 @@ pub fn self_elevated() -> bool {
     })
 }
 
+fn process_name(pid: u32) -> String {
+    unsafe {
+        let Ok(proc) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return String::new() };
+        let mut buf = [0u16; 512];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(proc, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len).is_ok();
+        let _ = CloseHandle(proc);
+        if !ok { return String::new(); }
+        let full = String::from_utf16_lossy(&buf[..len as usize]);
+        full.rsplit('\\').next().unwrap_or("").to_string()
+    }
+}
+
 pub struct Platform {
     desktop_cache: Cell<Option<(Instant, u128)>>,
     vdm: Option<IVirtualDesktopManager>,
     com_initialized: bool,
     elevated_pids: std::cell::RefCell<std::collections::HashMap<u32, (bool, Instant)>>,
+    /// Window that receives WM_HOTKEY.
+    pub hotkey_window: HWND,
 }
 
 pub fn hwnd_of(h: isize) -> HWND {
@@ -99,7 +127,7 @@ impl Platform {
         unsafe {
             let com_initialized = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
             let vdm = CoCreateInstance::<_, IVirtualDesktopManager>(&VirtualDesktopManager, None, CLSCTX_ALL).ok();
-            Self { vdm, com_initialized, desktop_cache: Cell::new(None), elevated_pids: Default::default() }
+            Self { vdm, com_initialized, desktop_cache: Cell::new(None), elevated_pids: Default::default(), hotkey_window: HWND::default() }
         }
     }
 
@@ -115,20 +143,27 @@ impl Platform {
         String::from_utf16_lossy(&buf[..n.min(512)])
     }
 
+    /// File name of the program that owns the window. Store apps share the frame host process, so
+    /// the process of their content window is used for them.
     pub fn exe_name(&self, h: isize) -> String {
-        unsafe {
-            let mut pid = 0u32;
-            GetWindowThreadProcessId(hwnd_of(h), Some(&mut pid));
-            let Ok(proc) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return String::new() };
-            let mut buf = [0u16; 512];
-            let mut len = buf.len() as u32;
-            let ok = QueryFullProcessImageNameW(proc, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len).is_ok();
-            let _ = CloseHandle(proc);
-            if !ok {
-                return String::new();
-            }
-            let full = String::from_utf16_lossy(&buf[..len as usize]);
-            full.rsplit('\\').next().unwrap_or("").to_string()
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(hwnd_of(h), Some(&mut pid)); }
+        let name = process_name(pid);
+        if !name.eq_ignore_ascii_case("ApplicationFrameHost.exe") { return name; }
+        unsafe extern "system" fn child(h: HWND, lp: LPARAM) -> BOOL {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let found = unsafe { &mut *(lp.0 as *mut (u32, u32)) };
+                let mut pid = 0u32;
+                unsafe { GetWindowThreadProcessId(h, Some(&mut pid)); }
+                if pid != 0 && pid != found.0 { found.1 = pid; return BOOL(0); }
+                BOOL(1)
+            })).unwrap_or_else(|_| { crate::app::callback_failed(); BOOL(0) })
+        }
+        let mut found = (pid, 0u32);
+        unsafe { let _ = EnumChildWindows(Some(hwnd_of(h)), Some(child), LPARAM(&mut found as *mut (u32, u32) as isize)); }
+        match process_name(found.1) {
+            content if content.is_empty() => name,
+            content => content,
         }
     }
 
@@ -228,7 +263,7 @@ impl Platform {
                 return false;
             }
             let class = self.class_name(h);
-            if matches!(class.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "TileworkOverlay" | "TileworkMain") {
+            if matches!(class.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "TileworkOverlay" | "TileworkMain" | "TileworkSettings") {
                 return false;
             }
             let mut r = RECT::default();
@@ -441,6 +476,49 @@ impl Win for Platform {
     }
     fn dpi(&self, h: isize) -> u32 {
         unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd_of(h)) }
+    }
+    fn monitor_dpi(&self, monitor: isize) -> u32 {
+        use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+        let (mut x, mut y) = (0u32, 0u32);
+        let monitor = windows::Win32::Graphics::Gdi::HMONITOR(monitor as *mut c_void);
+        if unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut x, &mut y) }.is_err() || x == 0 { return 96; }
+        x
+    }
+    fn identity(&self, h: isize) -> String {
+        use windows::Win32::Foundation::FILETIME;
+        use windows::Win32::System::Threading::GetProcessTimes;
+        let mut pid = 0u32;
+        unsafe {
+            GetWindowThreadProcessId(hwnd_of(h), Some(&mut pid));
+            let mut created = FILETIME::default();
+            if let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+                let (mut exit, mut kernel, mut user) = (FILETIME::default(), FILETIME::default(), FILETIME::default());
+                let _ = GetProcessTimes(process, &mut created, &mut exit, &mut kernel, &mut user);
+                let _ = CloseHandle(process);
+            }
+            format!("{pid}:{:x}{:08x}", created.dwHighDateTime, created.dwLowDateTime)
+        }
+    }
+    fn focus(&self, h: isize) -> bool {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEINPUT, MOUSEEVENTF_MOVE};
+        // A zero-distance mouse move lets the foreground request pass without joining input queues.
+        let input = INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi: MOUSEINPUT { dwFlags: MOUSEEVENTF_MOVE, ..Default::default() } } };
+        unsafe {
+            if SendInput(&[input], std::mem::size_of::<INPUT>() as i32) != 1 { return false; }
+            SetForegroundWindow(hwnd_of(h)).as_bool()
+        }
+    }
+    fn autostart(&self) -> Option<bool> {
+        crate::setup::is_running_installed().then(crate::setup::is_autostart_enabled)
+    }
+    fn set_autostart(&self, on: bool) -> Result<(), String> { crate::setup::set_autostart(on) }
+    fn register_hotkey(&self, id: i32, binding: Binding) -> bool {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, HOT_KEY_MODIFIERS, MOD_NOREPEAT};
+        unsafe { RegisterHotKey(Some(self.hotkey_window), id, HOT_KEY_MODIFIERS(binding.mods) | MOD_NOREPEAT, binding.vk).is_ok() }
+    }
+    fn unregister_hotkey(&self, id: i32) {
+        use windows::Win32::UI::Input::KeyboardAndMouse::UnregisterHotKey;
+        unsafe { let _ = UnregisterHotKey(Some(self.hotkey_window), id); }
     }
     fn move_size_active(&self, h: isize) -> Option<bool> {
         let thread = unsafe { GetWindowThreadProcessId(hwnd_of(h), None) };
@@ -800,6 +878,26 @@ mod snap_tests {
         assert!(tracked_visibility(true, 0, 0, 42));
         assert!(tracked_visibility(false, 2, 99, 42));
         assert!(!tracked_visibility(true, 2, 42, 42));
+    }
+
+    /// Touches the real hotkey table for a moment (no window, no input). Run with Tilework closed,
+    /// or expect Win+Y to be reported as taken by the running instance.
+    #[test]
+    #[ignore = "probes the hotkey table of this Windows session"]
+    fn defaults_are_accepted_by_this_windows() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS};
+        let probe = |b: crate::hotkeys::Binding| unsafe {
+            let ok = RegisterHotKey(None, 900, HOT_KEY_MODIFIERS(b.mods), b.vk).is_ok();
+            if ok { let _ = UnregisterHotKey(None, 900); }
+            ok
+        };
+        for a in crate::hotkeys::ACTIONS {
+            println!("{:<22} {} free={}", a.config_key(), a.default_binding(), probe(a.default_binding()));
+        }
+        // Control: combinations the Windows shell owns must be refused, or the probe proves nothing.
+        for text in ["Win+Left", "Win+Ctrl+Left", "Win+Alt+Up", "Win+E"] {
+            println!("control {text:<14} free={}", probe(crate::hotkeys::Binding::parse(text).unwrap()));
+        }
     }
 
     #[test]

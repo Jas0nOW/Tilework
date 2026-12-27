@@ -23,7 +23,7 @@ The goal is **that experience on Windows, as a small, free, trustworthy program*
 
 Non-goals: scripting languages, a status bar, tiling-by-keyboard as the only way to work, replacing
 the shell, workspaces that hide windows. The mouse is the primary tool; keyboard shortcuts are an
-optional addition **(planned)**.
+optional addition.
 
 ## 2. Core concepts
 
@@ -83,7 +83,13 @@ Release rechecks the cursor, window edges and target existence before committing
 Dragging a window edge moves the **divider** behind it. Dividers belong to zones, not windows:
 dragging the edge of one window inside a stack moves the divider for the whole stack. Outer screen
 edges have no divider. After a manual resize, sizes are kept (proportionally) when windows are
-added or removed; there is an "equalise" operation in the tree **(UI planned)**.
+added or removed; "Make all tiles equal" (tray menu or shortcut) gives every zone its equal share
+again.
+
+**Old windows keep their places.** A new, returning or restarted window never reorders the others.
+The layout (window handle, process identity and position in the tree) is written to `layout.txt`
+next to `config.ini`, so a restart or an update brings every window that still exists back to its
+place. A window that was away (for example on a monitor that was unplugged) rejoins where it was.
 
 ## 6. Minimum sizes
 
@@ -97,9 +103,9 @@ program does not fight them:
   only when its top-left corner matches the target within one pixel. An explicit replacement must
   yield the same larger size, followed by stable observations on separate polls after settling.
   Learned minima are capped at the monitor work area and forgotten when the window disappears.
-- If an arrangement violates minima, violating windows alone are considered for repositioning.
-  A candidate is accepted only when it reduces violations and retains all windows; unaffected
-  subtrees and manual weights are preserved. If no improvement is possible, the layout stays intact.
+- Sizes adapt first. If minima still do not fit, only the window that was added last may be moved;
+  if the minima fit without it, it floats instead. Older windows are never reordered.
+- The zone floor is given at 96 DPI and grows with the monitor's scale.
 
 Physical limit: Windows does not let an app go below its own minimum; no tiling program can change
 that. Rearranging (for example moving Discord into a column where its width hurts less) is the way
@@ -123,6 +129,10 @@ out.
 - Windows that Windows itself hides (cloaked, ghost UWP frames on the shown desktop) are ignored.
 
 ## 8. Things the program leaves alone
+
+- **Excluded programs** (`excluded_programs`, chosen in the tray menu or the settings window). Their
+  windows are released at once, keep a sensible size and position, and are tiled again as soon as
+  the program is removed from the list. Single windows can be floated with a shortcut.
 
 - **Maximized and full-screen windows** already tiled keep their reserved tile and are left alone until restored, including across minimize/restore. Neighbours keep their positions. A newly adopted maximized window is restored into its tile; genuinely full-screen untracked windows are not adopted. Full-screen detection requires monitor coverage and a style without the normal caption. A normal maximized window on a monitor without a visible taskbar is adopted and restored. A tile matching the whole monitor is still a tile.
 - Dialogs, tool windows, pop-ups, menus, tooltips, the taskbar and the desktop.
@@ -164,6 +174,21 @@ they show: an unchanged drag preview or frame costs no window-manager call, a hi
 is free, and only a new target re-asserts the topmost position. Painting uses the DC's stock brush,
 so no GDI object is created per paint. A display change makes the next update unconditional.
 
+## 10b. Keyboard shortcuts
+
+| Action | Default |
+|---|---|
+| Turn tiling on or off for the desktop | `Win+Y` |
+| Float or tile the current window | `Ctrl+Alt+Win+F` |
+| Make all tiles equal | `Ctrl+Alt+Win+E` |
+| Go to the window left, right, above, below | `Ctrl+Alt+Win+arrow` |
+| Swap with the window in that direction | `Ctrl+Shift+Win+arrow` |
+
+All of them work across monitors and can be changed, cleared or reset. They are registered with
+`RegisterHotKey`; a refused or doubled combination is shown in the settings window and announced,
+never dropped silently. While the window waits for new keys, the shortcuts are released and a
+low-level keyboard hook reads the combination.
+
 ## 11. Architecture
 
 ```
@@ -174,10 +199,12 @@ packaging/   per-user Inno Setup installer, Start Menu shortcut and uninstall re
 config.rs    key=value settings file (%LOCALAPPDATA%\<name>\config.ini), tolerant parser
 tree.rs      pure logic, no Windows calls: zone tree, placement policy (V3 progression), drop zones,
              nested splitting, bounded depth, minimum-aware layout, previews
+hotkeys.rs   shortcut actions, key combinations and the capture logic
 platform.rs  thin Windows layer: window/monitor/virtual-desktop queries, placement, Snap control
 app.rs       event loop: WinEvent hooks -> debounced reconcile -> apply; drag preview overlay;
-             focus border accent overlay; tray menu (autostart, updates, settings);
-             hotkey; focus follows mouse
+             focus border accent overlay; tray menu; shortcuts; focus follows mouse
+app/         commands.rs (exceptions, floating, equalise, keyboard moves, applying settings),
+             memory.rs (remembered layouts), settings_ui.rs (settings window)
 ```
 
 Key design decisions:
@@ -192,7 +219,7 @@ Key design decisions:
 - **Updates.** Release discovery uses HTTPS and validates the version and expected installer metadata. A background thread checks once per 24 h (state in `update-state.ini`; opt out with `check_updates=false`) and announces a new version with a tray balloon and menu item, at most once a day per version. One-click install (`src/update.rs`) fetches only `https://github.com/Jas0nOW/Tilework/releases/download/<vX.Y.Z>/` files with System32 `curl.exe` (HTTPS-only, size and time limits) into a fresh `%LOCALAPPDATA%\Tilework\updates\<attempt>` folder, hashes the installer with Windows CNG and compares it with `SHA256SUMS.txt`. Only then does Tilework quit through its normal shutdown (Snap restored, mutex released) and `main` starts the installer with `/SILENT /RelaunchTilework=1`; `Tilework.iss` relaunches the new exe. The checksum comes from the same release, so it guards against corruption and a tampered download path, not a compromised release (binaries are unsigned). Portable copies open the release page. An elevated Tilework keeps checking but never starts the installer (the per-user installer rejects administrators) or a browser; its notification, menu item and dialog show the release address and ask the user to start Tilework without administrator rights.
 - **Dependencies.** The official `windows` bindings provide Windows APIs, and `serde_json` parses release metadata.
 
-The tray icon is re-added after Explorer restarts. A named process mutex prevents a second manager in the same session. Tilework runs with the rights it was started with. A standard-user instance skips windows of elevated processes (UIPI blocks moving them); an elevated instance manages them. A standard instance that finds an elevated instance's mutex (access denied) treats it as already running. An elevated instance grants everyone in the session only SYNCHRONIZE access to its mutex, so the per-user installer and uninstaller still detect it. An elevated instance never launches the browser or an editor; it shows the address instead. The tray item "Restart as administrator" starts an elevated copy with the internal `--replace` flag, which waits up to 10 s for the old instance to release the mutex; the old instance exits only after the UAC prompt was accepted.
+The tray icon is re-added after Explorer restarts. A named process mutex prevents a second manager in the same session. Tilework runs with the rights it was started with. A standard-user instance skips windows of elevated processes (UIPI blocks moving them); an elevated instance manages them. A standard instance that finds an elevated instance's mutex (access denied) treats it as already running. An elevated instance grants everyone in the session only SYNCHRONIZE access to its mutex, so the per-user installer and uninstaller still detect it. An elevated instance never launches the browser; it shows the address instead. The tray item "Restart as administrator" starts an elevated copy with the internal `--replace` flag, which waits up to 10 s for the old instance to release the mutex; the old instance exits only after the UAC prompt was accepted.
 
 Diagnostics: a log at `%LOCALAPPDATA%\<name>\tilework.log` records adds, removals, drops,
 learned minimum sizes and desktop switches. The log is capped at 1 MB with one rotated backup.
@@ -202,9 +229,9 @@ without touching any window; `--filter TEXT` limits management to matching windo
 
 ## 12. Settings
 
-Settings are created only when missing. Tray changes reread the file and atomically update only the selected keys, preserving other manual edits. Read errors use defaults without replacing the unreadable file. If `LOCALAPPDATA` is unavailable, config writes and logging are disabled.
+Settings are changed in the settings window (tray menu **Settings...**, pages General, Not tiled and Shortcuts) or in the tray menu; both show the same values and apply at once. Every change rereads the file and atomically updates only the selected keys, preserving unknown lines, comments and other manual edits. Edits made by hand apply when the window is opened or Tilework restarts. Read errors use defaults without replacing the unreadable file. If `LOCALAPPDATA` is unavailable, config writes and logging are disabled.
 
-Tray menu and `config.ini`:
+Keys in `config.ini`:
 
 | Key | Default | Meaning |
 |---|---|---|
@@ -213,6 +240,9 @@ Tray menu and `config.ini`:
 | `focus_delay_ms` | `300` | how long the cursor must rest (50–5000) |
 | `min_zone_width` / `min_zone_height` | `260` / `160` | smallest zone |
 | `check_updates` | `true` | check GitHub once a day for a newer stable release (tray: **Check for updates automatically**) |
+| `border_width` | `2` | width of the frame around the focused window (1–10) |
+| `excluded_programs` | empty | program file names that are never tiled, separated by `|` |
+| `hotkey_toggle_tiling`, `hotkey_toggle_float`, `hotkey_equalise`, `hotkey_focus_left` … `hotkey_swap_down` | see 10b | a combination such as `Ctrl+Alt+Win+F`, or `none` |
 
 ## 13. Browser simulation and release verification
 

@@ -1,6 +1,7 @@
 //! User settings, stored as a plain `key=value` file in `%LOCALAPPDATA%\Tilework\config.ini`.
 //! Unknown keys and broken lines are ignored so an old or hand-edited file never stops the app.
 
+use crate::hotkeys::{self, Binding, Bindings, ACTIONS};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -16,11 +17,15 @@ pub struct Config {
     pub check_updates: bool,
     /// Width of the accent frame around the focused window (pixels).
     pub border_width: i32,
+    /// Program file names that are never tiled.
+    pub excluded: Vec<String>,
+    /// Keyboard shortcut of every action.
+    pub hotkeys: Bindings,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Self { focus_follows_mouse: true, focus_delay_ms: 300, min_zone_width: 260, min_zone_height: 160, verbose_log: false, check_updates: true, border_width: 2 }
+        Self { focus_follows_mouse: true, focus_delay_ms: 300, min_zone_width: 260, min_zone_height: 160, verbose_log: false, check_updates: true, border_width: 2, excluded: Vec::new(), hotkeys: hotkeys::default_bindings() }
     }
 }
 
@@ -37,24 +42,40 @@ impl Config {
             let line = line.trim();
             if line.starts_with('#') || line.starts_with(';') { continue; }
             let Some((k, v)) = line.split_once('=') else { continue };
-            let (k, v) = (k.trim(), v.trim());
-            match k {
-                "focus_follows_mouse" => if let Ok(b) = v.parse() { c.focus_follows_mouse = b; },
-                "focus_delay_ms" => if let Ok(n) = v.parse::<u64>() { c.focus_delay_ms = n.clamp(50, 5000); },
-                "min_zone_width" => if let Ok(n) = v.parse::<i32>() { c.min_zone_width = n.clamp(80, 1000); },
-                "min_zone_height" => if let Ok(n) = v.parse::<i32>() { c.min_zone_height = n.clamp(60, 1000); },
-                "verbose_log" => if let Ok(b) = v.parse() { c.verbose_log = b; },
-                "check_updates" => if let Ok(b) = v.parse() { c.check_updates = b; },
-                "border_width" => if let Ok(n) = v.parse::<i32>() { c.border_width = n.clamp(1, 10); },
-                _ => {}
-            }
+            c.apply(k.trim(), v.trim());
         }
         c
     }
 
+    /// Takes one `key=value` pair; unreadable values keep what is there.
+    pub fn apply(&mut self, k: &str, v: &str) {
+        let c = self;
+        match k {
+            "focus_follows_mouse" => if let Ok(b) = v.parse() { c.focus_follows_mouse = b; },
+            "focus_delay_ms" => if let Ok(n) = v.parse::<u64>() { c.focus_delay_ms = n.clamp(50, 5000); },
+            "min_zone_width" => if let Ok(n) = v.parse::<i32>() { c.min_zone_width = n.clamp(80, 1000); },
+            "min_zone_height" => if let Ok(n) = v.parse::<i32>() { c.min_zone_height = n.clamp(60, 1000); },
+            "verbose_log" => if let Ok(b) = v.parse() { c.verbose_log = b; },
+            "check_updates" => if let Ok(b) = v.parse() { c.check_updates = b; },
+            "border_width" => if let Ok(n) = v.parse::<i32>() { c.border_width = n.clamp(1, 10); },
+            "excluded_programs" => c.excluded = v.split('|').map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect(),
+            // A missing or unreadable value keeps the default; `none` switches the shortcut off.
+            _ => if let Some(i) = ACTIONS.iter().position(|a| a.config_key() == k) {
+                if v.eq_ignore_ascii_case("none") { c.hotkeys[i] = None; }
+                else if let Some(b) = Binding::parse(v) { c.hotkeys[i] = Some(b); }
+            }
+            }
+    }
+
+    /// The text written for a key.
+    pub fn value(&self, key: &str) -> Option<String> {
+        self.to_text().lines().filter_map(|line| line.split_once('=')).find(|(k, _)| *k == key).map(|(_, v)| v.to_string())
+    }
+
     pub fn to_text(&self) -> String {
-        format!(
-            "# Tilework settings (changes made here apply after restarting Tilework)\n\
+        let mut text = format!(
+            "# Tilework settings. Change them in the settings window (right-click the Tilework icon).\n\
+             # Edits made in this file apply when that window is opened or Tilework restarts.\n\
              # Hover a window for focus_delay_ms to give it the keyboard focus.\n\
              focus_follows_mouse={}\n\
              focus_delay_ms={}\n\
@@ -66,9 +87,16 @@ impl Config {
              # Check GitHub for a new release shortly after start and then once a day.\n\
              check_updates={}\n\
              # Width of the frame around the focused window, 1 to 10 (pixels).\n\
-             border_width={}\n",
-            self.focus_follows_mouse, self.focus_delay_ms, self.min_zone_width, self.min_zone_height, self.verbose_log, self.check_updates, self.border_width
-        )
+             border_width={}\n\
+             # Programs that are never tiled, separated by |.\n\
+             excluded_programs={}\n\
+             # Keyboard shortcuts; none switches one off.\n",
+            self.focus_follows_mouse, self.focus_delay_ms, self.min_zone_width, self.min_zone_height, self.verbose_log, self.check_updates, self.border_width, self.excluded.join("|")
+        );
+        for (action, binding) in ACTIONS.iter().zip(self.hotkeys) {
+            text.push_str(&format!("{}={}\n", action.config_key(), binding_text(binding)));
+        }
+        text
     }
 
     pub fn load() -> Self {
@@ -79,21 +107,19 @@ impl Config {
         load_from_path(&path)
     }
 
-    pub fn update_keys(keys: &[(&str, &str)]) -> std::io::Result<()> {
-        let path = Self::path().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "LOCALAPPDATA is unavailable"))?;
-        update_keys_at(&path, keys)
+    /// Rereads the settings file at `path`.
+    pub fn load_from(path: &Path) -> Self { load_from_path(path) }
+
+    pub fn update_keys_in(path: Option<&Path>, keys: &[(&str, &str)]) -> std::io::Result<()> {
+        let path = path.ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "LOCALAPPDATA is unavailable"))?;
+        update_keys_at(path, keys)
     }
 
-    /// Creates the defaults only when the config is absent; never replaces an existing file.
-    pub fn ensure_exists(&self) {
-        let Some(path) = Self::path() else {
-            crate::app::log("LOCALAPPDATA is unavailable; config file was not created");
-            return;
-        };
-        if let Err(e) = ensure_exists_at(&path, &self.to_text()) {
-            crate::app::log(&format!("could not create config: {e}"));
-        }
-    }
+}
+
+/// The value written for a shortcut.
+pub fn binding_text(binding: Option<Binding>) -> String {
+    binding.map_or_else(|| "none".to_string(), |b| b.to_string())
 }
 
 fn config_path(base: Option<std::ffi::OsString>) -> Option<PathBuf> {
@@ -370,7 +396,7 @@ mod tests {
 
     #[test]
     fn a_saved_config_reads_back_the_same() {
-        let c = Config { focus_follows_mouse: false, focus_delay_ms: 800, min_zone_width: 300, min_zone_height: 200, verbose_log: true, check_updates: false, border_width: 4 };
+        let c = Config { focus_follows_mouse: false, focus_delay_ms: 800, min_zone_width: 300, min_zone_height: 200, verbose_log: true, check_updates: false, border_width: 4, excluded: vec!["a.exe".into(), "b c.exe".into()], hotkeys: { let mut h = hotkeys::default_bindings(); h[0] = None; h[1] = Binding::parse("Ctrl+Win+F9"); h } };
         assert_eq!(Config::parse(&c.to_text()), c);
     }
 
@@ -392,6 +418,23 @@ mod tests {
     }
 
     #[test]
+    fn an_older_file_gets_no_exceptions_and_the_default_shortcuts() {
+        let c = Config::parse("focus_delay_ms=800\nborder_width=4\n");
+        assert!(c.excluded.is_empty());
+        assert_eq!(c.hotkeys, hotkeys::default_bindings());
+    }
+
+    #[test]
+    fn shortcuts_can_be_rebound_and_switched_off_and_broken_values_keep_the_default() {
+        let c = Config::parse("hotkey_toggle_tiling=none\nhotkey_toggle_float=Ctrl+Win+F9\nhotkey_equalise=banana\nhotkey_focus_left=\nexcluded_programs= a.exe | |B.exe\n");
+        assert_eq!(c.hotkeys[0], None);
+        assert_eq!(c.hotkeys[1], Binding::parse("Ctrl+Win+F9"));
+        assert_eq!(c.hotkeys[2], Some(ACTIONS[2].default_binding()));
+        assert_eq!(c.hotkeys[3], Some(ACTIONS[3].default_binding()));
+        assert_eq!(c.excluded, ["a.exe", "B.exe"]);
+    }
+
+    #[test]
     fn a_byte_order_mark_does_not_hide_the_first_setting() {
         // Some Windows editors save UTF-8 with a byte order mark.
         let c = Config::parse("\u{feff}focus_follows_mouse=false\r\nfocus_delay_ms=800\r\n");
@@ -404,7 +447,7 @@ mod tests {
     #[test]
     fn save_atomically_replaces_an_existing_config() {
         let path = test_file("atomic-overwrite");
-        let config = Config { focus_follows_mouse: false, focus_delay_ms: 900, min_zone_width: 320, min_zone_height: 220, verbose_log: false, check_updates: true, border_width: 3 };
+        let config = Config { focus_follows_mouse: false, focus_delay_ms: 900, min_zone_width: 320, min_zone_height: 220, verbose_log: false, check_updates: true, border_width: 3, ..Config::default() };
         std::fs::write(&path, "old contents").unwrap();
         save_to_path(&path, &config.to_text()).unwrap();
         assert_eq!(Config::parse(&std::fs::read_to_string(&path).unwrap()), config);
