@@ -50,6 +50,7 @@ def main():
 MinimumOSVersion: 10.0.19045.0
 InstallerType: inno
 Scope: user
+ElevationRequirement: elevationProhibited
 UpgradeBehavior: install
 ProductCode: '{PRODUCT_CODE}'
 ReleaseDate: {release["publishedAt"][:10]}
