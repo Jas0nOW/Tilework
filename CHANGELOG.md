@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- A welcome window on the first start (dragging, shortcuts, start with Windows); after an update a short "What's new" appears once. Both are in the tray menu under **Help and shortcuts...**.
+- The settings and welcome windows follow the light or dark mode of Windows.
+- The tray icon is grey and struck through while tiling is off on the current desktop.
+- **Not tiled** offers the programs that are open right now; typing a file name still works.
+- New **About** page: version, update check, links to the project, releases and problem reports, and the log folder.
+- Shorter tray menu. Focus on hover, window border, start with Windows, the automatic update check and the list of excluded programs are now changed in the settings window.
+- Fix releasing a window (float or "don't tile") doing nothing visible after a restart, a window that had no room never returning, excluding one Store app excluding all of them, hand edits of the excluded programs being overwritten, names with a dot such as `Microsoft.Photos` never matching, the tray menu acting on a window of another virtual desktop, and an older order coming back after a taskbar or resolution change.
 - One settings window (tray menu **Settings...**) replaces "Open settings file": general settings, programs that are not tiled and keyboard shortcuts, applied without a restart.
 - Keep programs out of the tiles (**Don't tile <program>** in the tray menu) and float single windows with a shortcut.
 - **Make all tiles equal** in the tray menu and as a shortcut.

@@ -4,6 +4,10 @@
 use crate::hotkeys::{self, Binding, Bindings, ACTIONS};
 use std::path::{Path, PathBuf};
 
+/// The process that hosts the windows of Store apps. It stands for all of them, so it is never
+/// offered or accepted as an exception.
+pub(crate) fn is_store_host(exe: &str) -> bool { exe.eq_ignore_ascii_case("ApplicationFrameHost.exe") }
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
     /// Hovering a tiled window for `focus_delay_ms` gives it the keyboard focus.
@@ -58,7 +62,7 @@ impl Config {
             "verbose_log" => if let Ok(b) = v.parse() { c.verbose_log = b; },
             "check_updates" => if let Ok(b) = v.parse() { c.check_updates = b; },
             "border_width" => if let Ok(n) = v.parse::<i32>() { c.border_width = n.clamp(1, 10); },
-            "excluded_programs" => c.excluded = v.split('|').map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect(),
+            "excluded_programs" => c.excluded = v.split('|').map(str::trim).filter(|s| !s.is_empty() && !is_store_host(s)).map(String::from).collect(),
             // A missing or unreadable value keeps the default; `none` switches the shortcut off.
             _ => if let Some(i) = ACTIONS.iter().position(|a| a.config_key() == k) {
                 if v.eq_ignore_ascii_case("none") { c.hotkeys[i] = None; }
@@ -133,6 +137,11 @@ fn legacy_config_path(path: &Path) -> Option<PathBuf> {
     Some(path.parent()?.parent()?.join("CosmicTile").join("config.ini"))
 }
 
+/// A settings file for a new user: the defaults, and a note that no introduction was shown yet.
+fn fresh_text() -> String {
+    format!("{}{}=0\n", Config::default().to_text(), crate::app::INTRO_SEEN_KEY)
+}
+
 fn load_from_path(path: &Path) -> Config {
     let _guard = match guard_parent(path) {
         Ok(guard) => guard,
@@ -154,7 +163,7 @@ fn load_from_path(path: &Path) -> Config {
                 return config;
             }
             let config = Config::default();
-            if let Err(write_error) = ensure_exists_at(path, &config.to_text()) {
+            if let Err(write_error) = ensure_exists_at(path, &fresh_text()) {
                 crate::app::log(&format!("could not create default config: {write_error}"));
             }
             config

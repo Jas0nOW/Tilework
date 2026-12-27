@@ -27,7 +27,7 @@ The demo is a single-monitor simulation. Add five windows to see the layout prog
 That's it. Works on Windows 10 (22H2) and Windows 11, 64-bit. No administrator rights needed. To also tile administrator windows, see [Administrator windows](#administrator-windows).
 
 **Handy to know**
-- **Start together with Windows:** right-click the Tilework icon next to the clock and tick **Start with Windows** (installed version only).
+- **Start together with Windows:** tick **Start Tilework with Windows** in the welcome window, or later in **Settings → General** (installed version only).
 - **Pause:** press `Win + Y` or click the icon.
 - **Uninstall:** open **Settings → Apps**, pick **Tilework** and click **Uninstall**.
 - **No installation wanted?** Download `Tilework-Portable-x64.exe` instead and just open it.
@@ -58,7 +58,7 @@ Tilework checks GitHub for a newer public stable release about a minute after it
 
 **One-click install** (installed copies): click the notification or the menu item. Tilework downloads the official `Tilework-Setup-x64.exe` and `SHA256SUMS.txt` of that release over HTTPS into `%LOCALAPPDATA%\Tilework\updates`, checks the installer against its published SHA-256, and only then closes itself, runs the installer for your user account and starts the new version again. If the check fails, nothing is installed and you get a message. The binaries are not code-signed, so this checksum is the integrity check. The portable exe cannot be replaced by the installer, so it opens the release page instead. A Tilework started as administrator only shows the release address; start it normally to install.
 
-- **Turn automatic checks off:** untick **Check for updates automatically** in the tray menu, or set `check_updates=false` in `config.ini`. **Check for updates…** still works manually, and `--check-update` checks from a terminal.
+- **Turn automatic checks off:** untick **Check for updates once a day** in **Settings → General**, or set `check_updates=false` in `config.ini`. **Check for updates** on the **About** page still works manually, and `--check-update` checks from a terminal.
 - If notifications are hidden by Windows Focus Assist, use the tray menu item.
 - Beta testers can check the Releases page for prereleases; they are never offered automatically.
 
@@ -77,7 +77,7 @@ To roll back, exit Tilework, verify the checksum of the desired version's instal
 | Action | Control |
 |---|---|
 | Pause or resume for this desktop | Tray icon or `Win + Y` |
-| Keep a program out of the tiles | Tray menu **Don't tile <program>** |
+| Keep a program out of the tiles | Tray menu **Don't tile <program>** or **Settings → Not tiled** |
 | Float or tile the current window | `Ctrl + Alt + Win + F` |
 | Make all tiles equal | Tray menu **Make all tiles equal** or `Ctrl + Alt + Win + E` |
 | Go to the neighbouring window | `Ctrl + Alt + Win + arrow` |
@@ -87,8 +87,9 @@ To roll back, exit Tilework, verify the checksum of the desired version's instal
 | Create a full-length zone | Drag to the screen edge |
 | Resize a divider | Drag a boundary of a tiled window |
 | Change settings and shortcuts | Tray menu **Settings...** |
+| See the introduction and shortcuts again | Tray menu **Help and shortcuts...** |
 
-The settings window has three pages: **General** (focus on hover, frame width, smallest tile size, update check, window titles in the log, start with Windows), **Not tiled** (the programs you excluded) and **Shortcuts** (change, clear or reset every key combination). Changes apply at once. A combination that Windows or another program already uses is shown there as not working.
+The settings window follows the light or dark mode of Windows and has four pages: **General** (focus on hover, frame width, smallest tile size, update check, window titles in the log, start with Windows), **Not tiled** (the programs you excluded; pick from the open ones or type a file name), **Shortcuts** (change, clear or reset every key combination) and **About** (version, updates, links, log folder). Changes apply at once. A combination that Windows or another program already uses is shown there as not working.
 
 Settings default to focus on hover after 300 ms, minimum tile size 260×160 px, a 2 px focus frame, and verbose logging off. They are stored in `config.ini`; edits made in that file by hand apply when the settings window is opened or Tilework restarts. Diagnostic files include `tilework.log` and one rotated backup. See [DESIGN.md](docs/DESIGN.md) for the layout and recovery rules.
 

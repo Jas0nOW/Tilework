@@ -90,6 +90,8 @@ again.
 The layout (window handle, process identity and position in the tree) is written to `layout.txt`
 next to `config.ini`, so a restart or an update brings every window that still exists back to its
 place. A window that was away (for example on a monitor that was unplugged) rejoins where it was.
+While windows stay on a monitor, the newest arrangement wins: a taskbar or resolution change never
+brings back an order remembered for the earlier work area.
 
 ## 6. Minimum sizes
 
@@ -130,7 +132,8 @@ out.
 
 ## 8. Things the program leaves alone
 
-- **Excluded programs** (`excluded_programs`, chosen in the tray menu or the settings window). Their
+- **Excluded programs** (`excluded_programs`, chosen in the tray menu or the settings window, never the Store app host
+  `ApplicationFrameHost.exe`, which would stand for every Store app). Their
   windows are released at once, keep a sensible size and position, and are tiled again as soon as
   the program is removed from the list. Single windows can be floated with a shortcut.
 
@@ -165,7 +168,7 @@ retried until the cursor moves to another window.
 
 ## 10a. Focus border accent overlay
 
-Windows 10/11 apps (especially borderless, Electron, Terminal, and modern custom-rendered windows) frequently ignore DWM window border attributes. Tilework uses a layered, click-through overlay window (`TileworkFocusBorder`) to draw an accent around the focused tiled window. Its width is the setting `border_width` (1 to 10 px, default 2), also selectable in the tray menu under **Window border** and applied at once. Eligibility follows the current foreground window and current desktop. Minimized, maximized, fullscreen and untracked windows clear the overlay.
+Windows 10/11 apps (especially borderless, Electron, Terminal, and modern custom-rendered windows) frequently ignore DWM window border attributes. Tilework uses a layered, click-through overlay window (`TileworkFocusBorder`) to draw an accent around the focused tiled window. Its width is the setting `border_width` (1 to 10 px, default 2), changed on the General page of the settings window and applied at once. Eligibility follows the current foreground window and current desktop. Minimized, maximized, fullscreen and untracked windows clear the overlay.
 
 The frame follows the focused window's own location, hide and cloak events (hooked for that window's
 process only, to keep the event volume low), so it moves with asynchronous placements and disappears
@@ -204,7 +207,8 @@ platform.rs  thin Windows layer: window/monitor/virtual-desktop queries, placeme
 app.rs       event loop: WinEvent hooks -> debounced reconcile -> apply; drag preview overlay;
              focus border accent overlay; tray menu; shortcuts; focus follows mouse
 app/         commands.rs (exceptions, floating, equalise, keyboard moves, applying settings),
-             memory.rs (remembered layouts), settings_ui.rs (settings window)
+             memory.rs (remembered layouts), settings_ui.rs (settings window),
+             welcome.rs (first-run and what's-new window), ui.rs (shared controls, light/dark)
 ```
 
 Key design decisions:
@@ -229,7 +233,22 @@ without touching any window; `--filter TEXT` limits management to matching windo
 
 ## 12. Settings
 
-Settings are changed in the settings window (tray menu **Settings...**, pages General, Not tiled and Shortcuts) or in the tray menu; both show the same values and apply at once. Every change rereads the file and atomically updates only the selected keys, preserving unknown lines, comments and other manual edits. Edits made by hand apply when the window is opened or Tilework restarts. Read errors use defaults without replacing the unreadable file. If `LOCALAPPDATA` is unavailable, config writes and logging are disabled.
+Settings are changed in the settings window (tray menu **Settings...**, pages General, Not tiled,
+Shortcuts and About) and apply at once. The tray menu holds only actions: tiling on/off, the actions
+for the current window and layout, an available update, Settings, Help and shortcuts, About, restart
+as administrator and Exit.
+
+**Introduction.** `intro_seen` in `config.ini` records which introduction was shown. A newly created
+file carries `intro_seen=0` (welcome); a file without the line comes from an older version and gets
+"What's new" once. The key is written when the window is shown, is not a setting and survives
+"Reset all settings". `--filter` test runs show nothing.
+
+**Look.** Both windows follow Windows' app light/dark mode (high contrast keeps the user's colours)
+and switch while open. The tray popup menu stays native. When tiling is off on the shown desktop the
+tray icon is grey and struck through and the tooltip says so.
+
+**About.** An elevated instance opens no page or folder; it shows the address.
+ Every change rereads the file and atomically updates only the selected keys, preserving unknown lines, comments and other manual edits. Edits made by hand apply when the window is opened or Tilework restarts. Read errors use defaults without replacing the unreadable file. If `LOCALAPPDATA` is unavailable, config writes and logging are disabled.
 
 Keys in `config.ini`:
 
@@ -239,7 +258,7 @@ Keys in `config.ini`:
 | `focus_follows_mouse` | `true` | focus the window under the cursor |
 | `focus_delay_ms` | `300` | how long the cursor must rest (50–5000) |
 | `min_zone_width` / `min_zone_height` | `260` / `160` | smallest zone |
-| `check_updates` | `true` | check GitHub once a day for a newer stable release (tray: **Check for updates automatically**) |
+| `check_updates` | `true` | check GitHub once a day for a newer stable release |
 | `border_width` | `2` | width of the frame around the focused window (1–10) |
 | `excluded_programs` | empty | program file names that are never tiled, separated by `|` |
 | `hotkey_toggle_tiling`, `hotkey_toggle_float`, `hotkey_equalise`, `hotkey_focus_left` … `hotkey_swap_down` | see 10b | a combination such as `Ctrl+Alt+Win+F`, or `none` |

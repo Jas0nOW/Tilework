@@ -2,6 +2,7 @@
 //! simulated platform.
 
 use super::scenarios::{app, poll, window, FakeWin, Window};
+use super::commands::About;
 use super::*;
 use crate::hotkeys::{Action, Binding, Direction, Outcome, ACTIONS, COUNT};
 
@@ -264,12 +265,7 @@ fn a_released_window_stays_reachable() {
 
 fn entries(a: &mut App<FakeWin>) -> Vec<(usize, String, bool)> {
     a.menu_target = a.menu_target();
-    let s = MenuSnapshot {
-        cfg: a.cfg.clone(), main: a.main, on: a.desktop_on(a.shown), target: a.menu_target.clone(),
-        toggle_keys: a.hotkey_text(Action::ToggleTiling), equalise_keys: a.hotkey_text(Action::Equalise),
-        float_keys: a.hotkey_text(Action::ToggleFloat), shortcut_problem: a.hotkey_problems(),
-    };
-    action_entries(&s)
+    action_entries(&a.menu_snapshot())
 }
 
 #[test]
@@ -306,7 +302,7 @@ fn the_tray_offers_the_program_used_last_and_both_directions_work() {
     a.p.windows.borrow_mut().remove(&2);
     a.reconcile(false);
     assert_eq!(entries(&mut a).len(), 1, "the window is gone: only equalise");
-    a.menu_command(MENU_UNEXCLUDE_BASE);
+    a.set_excluded("R&D.exe", false);
     assert!(a.cfg.excluded.is_empty());
 }
 
@@ -698,13 +694,6 @@ fn every_setting_changed_in_the_window_applies_at_once_and_keeps_the_users_lines
     assert_eq!((a.cfg.border_width, a.cfg.focus_delay_ms, a.cfg.min_zone_width), (10, 800, 400));
     assert_eq!(Config::load_from(&path).border_width, 10);
 
-    // What the tray menu changes is what the window shows, and the other way round.
-    a.menu_command(MENU_BORDER_BASE + 1);
-    assert_eq!(a.settings_view().numbers[1], "2");
-    a.menu_command(MENU_FFM_BASE);
-    assert!(a.settings_view().follow_mouse);
-    a.change_setting("focus_follows_mouse", "false");
-    assert!(!a.cfg.focus_follows_mouse, "the menu reads the same settings");
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }
 
@@ -768,9 +757,9 @@ fn start_with_windows_is_offered_only_to_the_installed_copy() {
     let (mut a, _) = fresh(1);
     assert_eq!(a.settings_view().autostart, None);
     a.p.autostart.set(Some(false));
-    a.menu_command(MENU_AUTOSTART);
+    assert!(a.set_autostart(true));
     assert_eq!(a.settings_view().autostart, Some(true));
-    a.menu_command(MENU_AUTOSTART);
+    assert!(a.set_autostart(false));
     assert_eq!(a.settings_view().autostart, Some(false));
 }
 
@@ -795,67 +784,328 @@ fn the_settings_window_layout_never_overlaps_and_fits_small_screens() {
     assert!(small < 192 && w <= AREA.w && h <= AREA.h, "{small} {w}x{h}");
 }
 
-/// Draws every page on a desktop of its own, which is never shown, and saves pictures to
-/// `TILEWORK_SCREENSHOT_DIR`. Nothing appears on the user's screen.
+/// Runs `f` on a thread whose windows live on a desktop of their own, which is never shown.
+fn on_hidden_desktop(f: impl FnOnce() + Send + 'static) {
+    use windows::Win32::System::StationsAndDesktops::{CreateDesktopW, SetThreadDesktop, DESKTOP_CONTROL_FLAGS};
+    use windows::Win32::UI::HiDpi::{SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
+    std::thread::spawn(move || {
+        unsafe {
+            let desktop = CreateDesktopW(w!("TileworkTest"), None, None, DESKTOP_CONTROL_FLAGS(0), 0x1000_0000, None).expect("hidden desktop");
+            // Without the switch no window may be created: it would appear on the visible desktop.
+            SetThreadDesktop(desktop).expect("switch to the hidden desktop");
+            SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        }
+        f();
+    }).join().unwrap();
+}
+
 #[test]
-#[ignore = "writes pictures of the settings window"]
+fn open_windows_follow_a_change_between_light_and_dark() {
+    on_hidden_desktop(|| {
+        let wrong = !ui::system_dark();
+        let windows = [settings_ui::create(0, 0, 96, wrong).expect("settings"), welcome::create(0, 0, 96, wrong).expect("welcome")];
+        for window in windows { assert_eq!(ui::is_dark(window), wrong); }
+        for window in windows {
+            unsafe { SendMessageW(window, WM_SETTINGCHANGE, None, None); }
+            assert_eq!(ui::is_dark(window), ui::system_dark());
+        }
+        for window in windows { unsafe { DestroyWindow(window).unwrap(); } }
+    });
+}
+
+/// Draws every page, light and dark, and saves pictures to `TILEWORK_SCREENSHOT_DIR`.
+/// Nothing appears on the user's screen.
+#[test]
+#[ignore = "writes pictures of the settings and welcome windows"]
 fn pictures_of_the_settings_window() {
     let Some(dir) = std::env::var_os("TILEWORK_SCREENSHOT_DIR").map(std::path::PathBuf::from) else { return };
-    let (mut a, _) = fresh(1);
+    let (mut a, _) = fresh(5);
     a.cfg.excluded = vec!["calc.exe".into(), "Spotify.exe".into()];
     a.p.refused.borrow_mut().push(Action::Equalise.default_binding());
     a.register_hotkeys();
+    for (h, file, name) in [(1, "chrome.exe", "Google Chrome"), (2, "explorer.exe", "Windows Explorer"), (3, "Code.exe", "Visual Studio Code"),
+        (4, "WINWORD.EXE", "Microsoft Word"), (5, "a-program-with-an-unusually-long-file-name.exe", "A program whose description goes on and on and on")] {
+        exe(&a, h, file);
+        a.p.names.borrow_mut().insert(file, name);
+    }
+    a.config_path = Some(std::path::PathBuf::from(r"C:\Users\Maria\AppData\Local\Tilework\config.txt"));
     let view = a.settings_view();
-    std::thread::spawn(move || unsafe { picture(&view, &dir) }).join().unwrap();
+    a.p.autostart.set(Some(true));
+    let intros = [welcome::Intro::Welcome, welcome::Intro::News].map(|i| a.intro_content(i));
+    on_hidden_desktop(move || {
+        for dark in [false, true] {
+            let theme = if dark { "dark" } else { "light" };
+            for dpi in [96u32, 144] {
+                let window = settings_ui::create(0, 0, dpi, dark).expect("window");
+                settings_ui::show_view(window, &view);
+                unsafe { let _ = ShowWindow(window, SW_SHOWNA); }
+                for page in 0..settings_ui::PAGES.len() {
+                    settings_ui::show_page(window, page);
+                    snapshot(window, &dir.join(format!("settings-{theme}-{dpi}-{page}.bmp")));
+                }
+                unsafe { DestroyWindow(window).unwrap(); }
+                for (name, content) in ["welcome", "news"].iter().zip(&intros) {
+                    let window = welcome::create(0, 0, dpi, dark).expect("window");
+                    welcome::show_content(window, content);
+                    unsafe { let _ = ShowWindow(window, SW_SHOWNA); }
+                    snapshot(window, &dir.join(format!("{name}-{theme}-{dpi}.bmp")));
+                    unsafe { DestroyWindow(window).unwrap(); }
+                }
+            }
+        }
+    });
 }
 
-unsafe fn picture(view: &settings_ui::View, dir: &std::path::Path) {
+fn snapshot(window: HWND, path: &std::path::Path) {
     use windows::Win32::Graphics::Gdi::*;
     use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
-    use windows::Win32::System::StationsAndDesktops::{CloseDesktop, CreateDesktopW, SetThreadDesktop, DESKTOP_CONTROL_FLAGS};
-    use windows::Win32::UI::HiDpi::{SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
     unsafe {
-        let desktop = CreateDesktopW(w!("TileworkTest"), None, None, DESKTOP_CONTROL_FLAGS(0), 0x1000_0000, None).expect("hidden desktop");
-        // Without the switch no window may be created: it would appear on the visible desktop.
-        SetThreadDesktop(desktop).expect("switch to the hidden desktop");
-        SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        for dpi in [96u32, 144] {
-            let window = settings_ui::create(0, 0, dpi).expect("window");
-            settings_ui::show_view(window, view);
-            let _ = ShowWindow(window, SW_SHOWNA);
-            let mut r = RECT::default();
-            GetWindowRect(window, &mut r).unwrap();
-            let (w, h) = (r.right - r.left, r.bottom - r.top);
-            for page in 0..settings_ui::PAGES.len() {
-                settings_ui::show_page(window, page);
-                let screen = GetDC(None);
-                let memory = CreateCompatibleDC(Some(screen));
-                let info = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: 40, biWidth: w, biHeight: h, biPlanes: 1, biBitCount: 32, ..Default::default() }, ..Default::default() };
-                let mut bits = std::ptr::null_mut();
-                let bitmap = CreateDIBSection(Some(memory), &info, DIB_RGB_COLORS, &mut bits, None, 0).unwrap();
-                let old = SelectObject(memory, bitmap.into());
-                assert!(PrintWindow(window, memory, PRINT_WINDOW_FLAGS(0)).as_bool());
-                let _ = GdiFlush();
-                let size = (w * h * 4) as usize;
-                let mut file = Vec::with_capacity(54 + size);
-                file.extend_from_slice(b"BM");
-                file.extend_from_slice(&(54 + size as u32).to_le_bytes());
-                file.extend_from_slice(&[0; 4]);
-                file.extend_from_slice(&54u32.to_le_bytes());
-                file.extend_from_slice(&40u32.to_le_bytes());
-                file.extend_from_slice(&w.to_le_bytes());
-                file.extend_from_slice(&h.to_le_bytes());
-                file.extend_from_slice(&[1, 0, 32, 0]);
-                file.extend_from_slice(&[0; 24]);
-                file.extend_from_slice(std::slice::from_raw_parts(bits as *const u8, size));
-                std::fs::write(dir.join(format!("settings-{dpi}-{page}.bmp")), file).unwrap();
-                SelectObject(memory, old);
-                let _ = DeleteObject(bitmap.into());
-                let _ = DeleteDC(memory);
-                ReleaseDC(None, screen);
-            }
-            DestroyWindow(window).unwrap();
-        }
-        let _ = CloseDesktop(desktop);
+        let mut r = RECT::default();
+        GetWindowRect(window, &mut r).unwrap();
+        let (w, h) = (r.right - r.left, r.bottom - r.top);
+        let screen = GetDC(None);
+        let memory = CreateCompatibleDC(Some(screen));
+        let info = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: 40, biWidth: w, biHeight: h, biPlanes: 1, biBitCount: 32, ..Default::default() }, ..Default::default() };
+        let mut bits = std::ptr::null_mut();
+        let bitmap = CreateDIBSection(Some(memory), &info, DIB_RGB_COLORS, &mut bits, None, 0).unwrap();
+        let old = SelectObject(memory, bitmap.into());
+        assert!(PrintWindow(window, memory, PRINT_WINDOW_FLAGS(0)).as_bool());
+        let _ = GdiFlush();
+        let size = (w * h * 4) as usize;
+        let mut file = Vec::with_capacity(54 + size);
+        file.extend_from_slice(b"BM");
+        file.extend_from_slice(&(54 + size as u32).to_le_bytes());
+        file.extend_from_slice(&[0; 4]);
+        file.extend_from_slice(&54u32.to_le_bytes());
+        file.extend_from_slice(&40u32.to_le_bytes());
+        file.extend_from_slice(&w.to_le_bytes());
+        file.extend_from_slice(&h.to_le_bytes());
+        file.extend_from_slice(&[1, 0, 32, 0]);
+        file.extend_from_slice(&[0; 24]);
+        file.extend_from_slice(std::slice::from_raw_parts(bits as *const u8, size));
+        std::fs::write(path, file).unwrap();
+        SelectObject(memory, old);
+        let _ = DeleteObject(bitmap.into());
+        let _ = DeleteDC(memory);
+        ReleaseDC(None, screen);
     }
+}
+
+// ---------- welcome, open programs, about, tray ----------
+
+#[test]
+fn a_new_user_is_welcomed_once_and_an_update_shows_the_news_once() {
+    use welcome::{intro_due, Intro};
+    assert_eq!(intro_due("intro_seen=0\n"), Some(Intro::Welcome));
+    assert_eq!(intro_due("# old file\nborder_width=2\n"), Some(Intro::News));
+    assert_eq!(intro_due(""), Some(Intro::News));
+    assert_eq!(intro_due("intro_seen=1\n"), None);
+    assert_eq!(intro_due("\u{feff}intro_seen = 7\r\n"), None);
+
+    let path = temp_config("intro");
+    let _ = std::fs::remove_file(&path);
+    Config::load_from(&path);
+    assert_eq!(intro_due(&std::fs::read_to_string(&path).unwrap()), Some(Intro::Welcome));
+    let (mut a, _) = fresh(1);
+    a.config_path = Some(path.clone());
+    a.intro_shown();
+    assert_eq!(intro_due(&std::fs::read_to_string(&path).unwrap()), None);
+    // Resetting the settings is no reason to greet anybody again.
+    a.reset_settings();
+    assert_eq!(intro_due(&std::fs::read_to_string(&path).unwrap()), None);
+    // An existing file is never rewritten just by starting.
+    std::fs::write(&path, "border_width=2\n").unwrap();
+    Config::load_from(&path);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "border_width=2\n");
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+#[test]
+fn the_welcome_window_shows_the_shortcuts_that_are_really_set() {
+    let (mut a, _) = fresh(1);
+    a.register_hotkeys();
+    let c = a.intro_content(welcome::Intro::Welcome);
+    assert!(c.keys[3].1.ends_with("+arrow keys") && c.keys[4].1.ends_with("+arrow keys") && c.keys[3].1 != c.keys[4].1, "{:?}", c.keys);
+    assert_eq!(c.autostart, None);
+    a.p.refused.borrow_mut().push(Action::Equalise.default_binding());
+    a.set_hotkeys(&[(Action::ToggleFloat, None), (Action::Focus(Direction::Left), Binding::parse("Ctrl+Win+F9"))]);
+    let c = a.intro_content(welcome::Intro::News);
+    assert_eq!(c.keys[1].1, "Not set");
+    assert!(c.keys[2].1.ends_with("(not working)"), "{:?}", c.keys);
+    assert_eq!(c.keys[3].1, "See Settings, Shortcuts");
+}
+
+#[test]
+fn the_welcome_window_layout_never_overlaps() {
+    for dpi in [96, 120, 144, 192] {
+        let ((w, h), items) = welcome::layout(dpi);
+        assert!(items.iter().all(|i| i.1.x >= 0 && i.1.y >= 0 && i.1.right() <= w && i.1.bottom() <= h), "{dpi}");
+        assert_no_overlap(&items.iter().map(|i| i.1).collect::<Vec<_>>());
+    }
+}
+
+#[test]
+fn open_programs_are_offered_by_name_until_they_are_kept_out() {
+    let (mut a, _) = fresh(5);
+    for (h, file) in [(1, "chrome.exe"), (2, "Chrome.exe"), (3, "tool.exe"), (4, "tilework.exe"), (5, "gone.exe")] { exe(&a, h, file); }
+    a.p.names.borrow_mut().insert("chrome.exe", "Google Chrome");
+    a.p.names.borrow_mut().insert("tool.exe", "Tool");
+    // A minimized program is still open; a hidden window is not.
+    a.p.windows.borrow_mut().get_mut(&3).unwrap().minimized = true;
+    a.p.windows.borrow_mut().get_mut(&5).unwrap().hidden = true;
+    let entry = |exe: &str, label: &str| (exe.to_string(), label.to_string());
+    assert_eq!(a.settings_view().open, [entry("chrome.exe", "Google Chrome (chrome.exe)"), entry("tool.exe", "tool.exe")]);
+    a.set_excluded("chrome.exe", true);
+    assert_eq!(a.settings_view().open, [entry("tool.exe", "tool.exe")]);
+    a.set_excluded("chrome.exe", false);
+    assert_eq!(a.settings_view().open.len(), 2);
+}
+
+#[test]
+fn the_about_page_opens_pages_and_the_log_folder_but_never_as_administrator() {
+    let (mut a, _) = fresh(1);
+    assert!(!a.about(About::LogFolder).is_empty() && a.p.opened.borrow().is_empty());
+    a.config_path = Some(std::path::PathBuf::from(r"C:\data\Tilework\config.txt"));
+    for what in [About::Project, About::Releases, About::Issues, About::LogFolder] { assert_eq!(a.about(what), ""); }
+    assert_eq!(a.p.opened.borrow().len(), 4);
+    assert_eq!(a.p.opened.borrow()[3], r"C:\data\Tilework");
+    assert!(a.p.opened.borrow()[..3].iter().all(|url| url.starts_with("https://github.com/Jas0nOW/Tilework")));
+    a.p.elevated.set(true);
+    assert!(a.about(About::Project).contains("https://github.com/Jas0nOW/Tilework"));
+    assert_eq!(a.p.opened.borrow().len(), 4);
+}
+
+#[test]
+fn the_tray_menu_is_short_and_shows_the_state() {
+    let (mut a, _) = fresh(2);
+    a.reconcile(false);
+    a.register_hotkeys();
+    let labels = |a: &mut App<FakeWin>| menu_items(&a.menu_snapshot()).into_iter()
+        .filter_map(|i| match i { MenuItem::Entry { label, .. } => Some(label), MenuItem::Separator => None }).collect::<Vec<_>>();
+    let on = labels(&mut a);
+    assert!(on[0].starts_with("Turn tiling off") && on[0].contains('\t'), "{on:?}");
+    for wanted in ["Settings...", "Help and shortcuts...", "About Tilework...", "Restart as administrator", "Exit Tilework"] {
+        assert!(on.iter().any(|l| l == wanted), "{wanted} {on:?}");
+    }
+    assert!(on.len() <= 10, "{on:?}");
+    assert!(a.tray_tip().contains("ON for this desktop"));
+    a.toggle();
+    assert!(labels(&mut a)[0].starts_with("Turn tiling on"));
+    assert!(a.tray_tip().contains("OFF for this desktop"));
+    a.p.elevated.set(true);
+    assert!(labels(&mut a).iter().any(|l| l == "Running as administrator"));
+    assert!(a.tray_tip().ends_with("(Administrator)"));
+}
+
+#[test]
+fn the_tray_picture_differs_in_shape_when_tiling_is_off() {
+    let (on, off) = (icon_pixels(true), icon_pixels(false));
+    let shape = |px: &[u32]| px.iter().map(|&p| p >> 24 != 0).collect::<Vec<_>>();
+    assert!(shape(&on).iter().zip(shape(&off)).filter(|(a, b)| **a != *b).count() > 100);
+}
+
+// ---------- review findings ----------
+
+/// After a restart the windows sit on their tiles, which must not count as their place from before
+/// tiling: releasing one has to move it visibly.
+#[test]
+fn a_window_released_after_a_restart_does_not_stay_on_its_old_tile() {
+    for exclude in [false, true] {
+        let path = temp_config("release-restart");
+        let (mut a, _) = fresh(4);
+        a.config_path = Some(path.clone());
+        exe(&a, 2, "chat.exe");
+        a.reconcile(false);
+        let tiles = rects(&a, 1..=4);
+
+        let (mut b, _) = fresh(4);
+        b.config_path = Some(path.clone());
+        exe(&b, 2, "chat.exe");
+        for (h, r) in (1..=4).zip(&tiles) { b.p.windows.borrow_mut().get_mut(&h).unwrap().rect = *r; }
+        b.load_layout();
+        b.reconcile(false);
+        if exclude { b.set_excluded("chat.exe", true); } else { b.toggle_float(2); }
+        assert_eq!(rect(&b, 2), commands::release_rect(AREA, None), "exclude={exclude}");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+}
+
+#[test]
+fn a_window_that_gave_way_returns_although_older_windows_are_already_too_small() {
+    let (mut a, _) = fresh(2);
+    a.reconcile(false);
+    a.mins.insert(1, LearnedMinimum { size: (2500, 0), dpi: 96 });
+    a.yielded.insert(3);
+    open(&mut a, 3);
+    assert!(tiled(&a, 3) && a.yielded.is_empty());
+}
+
+#[test]
+fn the_store_app_host_is_never_offered_or_accepted_as_an_exception() {
+    let path = temp_config("store-host");
+    std::fs::write(&path, "").unwrap();
+    let (mut a, _) = fresh(2);
+    a.config_path = Some(path.clone());
+    for h in [1, 2] { exe(&a, h, "ApplicationFrameHost.exe"); }
+    a.reconcile(false);
+    a.p.foreground.set(1);
+    a.refresh_focus();
+    assert_eq!(a.menu_target(), None);
+    a.set_excluded("ApplicationFrameHost.exe", true);
+    a.add_exception("applicationframehost");
+    assert!(a.cfg.excluded.is_empty() && tiled(&a, 1) && tiled(&a, 2));
+    assert!(Config::parse("excluded_programs=ApplicationFrameHost.exe|a.exe").excluded == ["a.exe"]);
+    assert!(a.settings_view().open.is_empty());
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+#[test]
+fn changing_the_exceptions_keeps_entries_added_to_the_file_by_hand() {
+    let path = temp_config("hand-list");
+    std::fs::write(&path, "excluded_programs=chat.exe\n").unwrap();
+    let (mut a, _) = fresh(1);
+    a.config_path = Some(path.clone());
+    a.reload_settings();
+    std::fs::write(&path, "excluded_programs=chat.exe|game.exe\n").unwrap();
+    a.set_excluded("calc.exe", true);
+    assert_eq!(Config::load_from(&path).excluded, ["chat.exe", "game.exe", "calc.exe"]);
+    std::fs::write(&path, "excluded_programs=chat.exe|game.exe|calc.exe|new.exe\n").unwrap();
+    a.set_excluded("chat.exe", false);
+    assert_eq!(Config::load_from(&path).excluded, ["game.exe", "calc.exe", "new.exe"]);
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+#[test]
+fn a_typed_name_with_a_dot_still_gets_its_extension() {
+    let (mut a, _) = fresh(1);
+    for typed in ["Microsoft.Photos", "Tool.EXE", "calc"] { assert!(a.add_exception(typed)); }
+    assert_eq!(a.cfg.excluded, ["Microsoft.Photos.exe", "Tool.EXE", "calc.exe"]);
+}
+
+#[test]
+fn the_tray_menu_only_acts_on_a_window_of_the_shown_desktop() {
+    let (mut a, _) = fresh(2);
+    a.reconcile(false);
+    a.p.foreground.set(2);
+    a.refresh_focus();
+    assert!(a.menu_target().is_some());
+    a.p.windows.borrow_mut().get_mut(&2).unwrap().desktop = 2;
+    assert_eq!(a.menu_target(), None);
+}
+
+/// A changed work area (taskbar, resolution) must not bring back an order remembered from before.
+#[test]
+fn the_newest_arrangement_wins_while_the_windows_stay_on_their_monitor() {
+    let (mut a, key) = fresh(3);
+    a.reconcile(false);
+    let other = Rect::new(0, 0, 1920, 1080);
+    a.p.area.set(other);
+    a.refresh_surfaces();
+    assert!(a.surfaces.get_mut(&key).unwrap().tree.swap(1, 3));
+    a.apply(key, true);
+    a.reconcile(false);
+    let newest = order(&a, key, 1..=3);
+    a.p.area.set(AREA);
+    a.refresh_surfaces();
+    assert_eq!(order(&a, key, 1..=3), newest);
 }

@@ -5,23 +5,21 @@
 //! the keys, so combinations that Windows or other programs own reach Tilework and can be
 //! reported instead of acting.
 
-use super::{callback_guard, log, wide, App, APP};
+use super::ui::{self, checked, control, set_check, set_text, text_of, Builder, Fonts, Tone};
+use super::{callback_guard, log, wide, About, App, APP};
 use crate::config::Config;
 use crate::hotkeys::{Action, Bindings, Capture, Outcome, Status, ACTIONS, COUNT};
 use crate::platform::Win;
-use crate::tree::{scaled, Rect};
+use crate::tree::Rect;
 use std::cell::{Cell, RefCell};
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{CreateFontIndirectW, DeleteObject, GetMonitorInfoW, GetSysColor, GetSysColorBrush, MonitorFromPoint, SetBkMode, SetTextColor, COLOR_GRAYTEXT, COLOR_WINDOW, COLOR_WINDOWTEXT, HDC, HFONT, MONITORINFO, MONITOR_DEFAULTTONEAREST, TRANSPARENT};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForMonitor, SystemParametersInfoForDpi, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Controls::{InitCommonControlsEx, ICC_TAB_CLASSES, INITCOMMONCONTROLSEX, NMHDR, TCIF_TEXT, TCITEMW, TCM_GETCURSEL, TCM_INSERTITEMW, TCM_SETCURSEL, TCN_SELCHANGE};
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus, GetKeyState, SetFocus, VK_CONTROL, VK_NEXT, VK_PRIOR, VK_SHIFT, VK_TAB};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const WM_CAPTURE: u32 = WM_APP + 20;
-const EM_SETLIMITTEXT: u32 = 0x00C5;
 const ID_ROW: usize = 1000; // + row * 3 + (0 keys, 1 clear, 2 default)
 const ID_LABEL: usize = 2000;
 const ID_STATUS: usize = 3000;
@@ -48,8 +46,26 @@ const ID_ADD_LABEL: usize = 6003;
 const ID_ADD_NAME: usize = 6004;
 const ID_ADD: usize = 6005;
 const ID_ADD_HINT: usize = 6006;
+const ID_EXCLUDED_LABEL: usize = 6007;
+const ID_OPEN_LABEL: usize = 6008;
+const ID_OPEN: usize = 6009;
+const ID_ADD_OPEN: usize = 6010;
 
-pub(super) const PAGES: [&str; 3] = ["General", "Not tiled", "Shortcuts"];
+const ID_ABOUT_TITLE: usize = 7000;
+const ID_ABOUT_TEXT: usize = 7001;
+const ID_ABOUT_UPDATE: usize = 7002;
+const ID_ABOUT_PROJECT: usize = 7003;
+const ID_ABOUT_RELEASES: usize = 7004;
+const ID_ABOUT_NOTE: usize = 7005;
+const ID_HELP_TITLE: usize = 7006;
+const ID_HELP_TEXT: usize = 7007;
+const ID_ABOUT_LOGS: usize = 7008;
+const ID_ABOUT_ISSUE: usize = 7009;
+const ID_ABOUT_PATH: usize = 7010;
+
+pub(super) const ABOUT_PAGE: usize = 3;
+
+pub(super) const PAGES: [&str; 4] = ["General", "Not tiled", "Shortcuts", "About"];
 
 /// The number settings: config key, label, smallest and largest value.
 pub(super) const NUMBERS: [(&str, &str, u64, u64); 4] = [
@@ -58,6 +74,8 @@ pub(super) const NUMBERS: [(&str, &str, u64, u64); 4] = [
     ("min_zone_width", "Smallest tile width (pixels)", 80, 1000),
     ("min_zone_height", "Smallest tile height (pixels)", 60, 1000),
 ];
+
+const HELP_TEXT: &str = "Tilework writes what it does into a log. Window titles are left out unless you allow them on the General page. To report a problem, open the log folder and attach tilework.log. The command tilework.exe --dump lists the windows Tilework sees without moving them.";
 
 const SHORTCUT_INTRO: &str = "Choose a shortcut, then press the new keys. Esc cancels, Delete removes the shortcut. Combinations with Ctrl, Alt or Win are possible.";
 
@@ -79,6 +97,9 @@ pub(super) struct View {
     /// `None` when this copy is not installed and cannot start with Windows.
     pub(super) autostart: Option<bool>,
     pub(super) excluded: Vec<String>,
+    /// Programs that are open and tiled: (file name, what the list shows).
+    pub(super) open: Vec<(String, String)>,
+    pub(super) log_folder: String,
     pub(super) rows: Vec<Row>,
 }
 
@@ -106,7 +127,7 @@ pub(super) type Item = (usize, Rect, Option<usize>);
 
 /// Client size and every control of the window.
 pub(super) fn layout(dpi: u32) -> ((i32, i32), Vec<Item>) {
-    let r = |x, y, w, h| Rect::new(scaled(x, dpi), scaled(y, dpi), scaled(w, dpi), scaled(h, dpi));
+    let r = |x, y, w, h| ui::at(dpi, x, y, w, h);
     let mut items = vec![(ID_TABS, r(8, 8, 880, 26), None), (ID_CANCEL, r(798, 464, 90, 28), None)];
 
     let general = Some(0);
@@ -124,13 +145,30 @@ pub(super) fn layout(dpi: u32) -> ((i32, i32), Vec<Item>) {
     items.push((ID_RESET_NOTE, r(296, 370, 570, 22), general));
 
     let exceptions = Some(1);
-    items.push((ID_EXCEPTIONS_INTRO, r(24, 50, 848, 24), exceptions));
-    items.push((ID_EXCEPTIONS, r(24, 80, 420, 290), exceptions));
-    items.push((ID_REMOVE, r(456, 80, 150, 28), exceptions));
-    items.push((ID_ADD_LABEL, r(24, 386, 140, 24), exceptions));
-    items.push((ID_ADD_NAME, r(172, 386, 272, 24), exceptions));
-    items.push((ID_ADD, r(456, 384, 150, 28), exceptions));
-    items.push((ID_ADD_HINT, r(24, 418, 848, 22), exceptions));
+    items.push((ID_EXCEPTIONS_INTRO, r(24, 46, 848, 24), exceptions));
+    items.push((ID_EXCLUDED_LABEL, r(24, 76, 420, 22), exceptions));
+    items.push((ID_EXCEPTIONS, r(24, 100, 420, 236), exceptions));
+    items.push((ID_REMOVE, r(24, 344, 150, 28), exceptions));
+    items.push((ID_OPEN_LABEL, r(456, 76, 416, 22), exceptions));
+    items.push((ID_OPEN, r(456, 100, 416, 236), exceptions));
+    items.push((ID_ADD_OPEN, r(456, 344, 150, 28), exceptions));
+    items.push((ID_ADD_LABEL, r(24, 390, 170, 24), exceptions));
+    items.push((ID_ADD_NAME, r(200, 390, 244, 24), exceptions));
+    items.push((ID_ADD, r(456, 388, 150, 28), exceptions));
+    items.push((ID_ADD_HINT, r(24, 424, 848, 22), exceptions));
+
+    let about = Some(ABOUT_PAGE);
+    items.push((ID_ABOUT_TITLE, r(24, 48, 500, 32), about));
+    items.push((ID_ABOUT_TEXT, r(24, 84, 848, 24), about));
+    items.push((ID_ABOUT_UPDATE, r(24, 118, 180, 30), about));
+    items.push((ID_ABOUT_PROJECT, r(212, 118, 180, 30), about));
+    items.push((ID_ABOUT_RELEASES, r(400, 118, 180, 30), about));
+    items.push((ID_ABOUT_NOTE, r(24, 156, 848, 40), about));
+    items.push((ID_HELP_TITLE, r(24, 206, 500, 32), about));
+    items.push((ID_HELP_TEXT, r(24, 244, 640, 72), about));
+    items.push((ID_ABOUT_LOGS, r(24, 328, 180, 30), about));
+    items.push((ID_ABOUT_ISSUE, r(212, 328, 180, 30), about));
+    items.push((ID_ABOUT_PATH, r(24, 366, 848, 24), about));
 
     let shortcuts = Some(2);
     items.push((ID_INTRO, r(24, 44, 848, 36), shortcuts));
@@ -143,16 +181,11 @@ pub(super) fn layout(dpi: u32) -> ((i32, i32), Vec<Item>) {
         items.push((ID_STATUS + i, r(572, y, 308, 26), shortcuts));
     }
     items.push((ID_RESET_KEYS, r(24, 418, 260, 28), shortcuts));
-    ((scaled(896, dpi), scaled(500, dpi)), items)
+    ((crate::tree::scaled(896, dpi), crate::tree::scaled(500, dpi)), items)
 }
 
 /// Shrinks the scale when the window would not fit the work area.
-pub(super) fn fitting_dpi(dpi: u32, work: Rect) -> u32 {
-    let ((width, height), _) = layout(96);
-    let fit_w = i64::from(work.w - 16) * 96 / i64::from(width);
-    let fit_h = i64::from(work.h - 48) * 96 / i64::from(height);
-    dpi.min(fit_w.min(fit_h).clamp(72, 960) as u32)
-}
+pub(super) fn fitting_dpi(dpi: u32, work: Rect) -> u32 { ui::fitting_dpi(dpi, work, layout(96).0) }
 
 struct Capturing {
     window: HWND,
@@ -165,7 +198,9 @@ struct Capturing {
 
 thread_local! {
     static WINDOW: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
-    static FONT: Cell<HFONT> = const { Cell::new(HFONT(std::ptr::null_mut())) };
+    static FONT: Cell<Fonts> = const { Cell::new(Fonts::NONE) };
+    /// File names behind the entries of the list of open programs.
+    static OPEN_SHOWN: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     static LAST_FOCUS: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
     static PROBLEMS: Cell<u32> = const { Cell::new(0) };
     static CAPTURE: RefCell<Option<Capturing>> = const { RefCell::new(None) };
@@ -181,6 +216,8 @@ impl<P: Win> App<P> {
             verbose_log: self.cfg.verbose_log,
             autostart: self.p.autostart(),
             excluded: self.cfg.excluded.clone(),
+            open: self.open_programs(),
+            log_folder: self.log_folder().unwrap_or_default(),
             rows: rows(&self.cfg.hotkeys, &self.hotkey_status),
         }
     }
@@ -202,25 +239,6 @@ fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
     APP.with(|a| a.try_borrow_mut().ok().and_then(|mut g| g.as_mut().map(f)))
 }
 
-fn control(window: HWND, id: usize) -> HWND {
-    unsafe { GetDlgItem(Some(window), id as i32).unwrap_or_default() }
-}
-
-fn set_text(window: HWND, id: usize, text: &str) {
-    let text = wide(text);
-    unsafe { let _ = SetWindowTextW(control(window, id), PCWSTR(text.as_ptr())); }
-}
-
-fn set_check(window: HWND, id: usize, on: bool) {
-    unsafe { SendMessageW(control(window, id), BM_SETCHECK, Some(WPARAM(usize::from(on))), None); }
-}
-
-fn text_of(window: HWND, id: usize) -> String {
-    let mut buffer = [0u16; 261];
-    let len = unsafe { GetWindowTextW(control(window, id), &mut buffer) };
-    String::from_utf16_lossy(&buffer[..len.max(0) as usize])
-}
-
 pub(super) fn show_view(window: HWND, view: &View) {
     set_check(window, ID_FOLLOW, view.follow_mouse);
     set_check(window, ID_CHECK_UPDATES, view.check_updates);
@@ -233,20 +251,9 @@ pub(super) fn show_view(window: HWND, view: &View) {
     set_text(window, ID_AUTOSTART_NOTE, if view.autostart.is_none() { "Only the installed version can start with Windows." } else { "" });
     for (i, value) in view.numbers.iter().enumerate() { set_text(window, ID_NUMBER + i, value); }
 
-    let list = control(window, ID_EXCEPTIONS);
-    unsafe {
-        let selected = SendMessageW(list, LB_GETCURSEL, None, None).0;
-        SendMessageW(list, LB_RESETCONTENT, None, None);
-        for exe in &view.excluded {
-            let text = wide(exe);
-            SendMessageW(list, LB_ADDSTRING, None, Some(LPARAM(text.as_ptr() as isize)));
-        }
-        if !view.excluded.is_empty() {
-            let keep = (selected.max(0) as usize).min(view.excluded.len() - 1);
-            SendMessageW(list, LB_SETCURSEL, Some(WPARAM(keep)), None);
-        }
-        let _ = EnableWindow(control(window, ID_REMOVE), !view.excluded.is_empty());
-    }
+    fill_lists(window, view);
+    set_text(window, ID_ABOUT_PATH, &if view.log_folder.is_empty() { "There is no log folder on this system.".to_string() } else { format!("Log folder: {}", view.log_folder) });
+    unsafe { let _ = EnableWindow(control(window, ID_ABOUT_LOGS), !view.log_folder.is_empty()); }
 
     let mut problems = 0;
     for (i, row) in view.rows.iter().enumerate() {
@@ -256,6 +263,32 @@ pub(super) fn show_view(window: HWND, view: &View) {
     for (i, row) in view.rows.iter().enumerate() {
         set_text(window, ID_ROW + i * 3, &row.keys);
         set_text(window, ID_STATUS + i, &row.status);
+    }
+}
+
+/// Fills a list box and keeps the selected entry, or the same position, selected.
+fn fill_list(list: HWND, entries: &[&str]) {
+    unsafe {
+        let selected = SendMessageW(list, LB_GETCURSEL, None, None).0;
+        SendMessageW(list, LB_RESETCONTENT, None, None);
+        for entry in entries {
+            let text = wide(entry);
+            SendMessageW(list, LB_ADDSTRING, None, Some(LPARAM(text.as_ptr() as isize)));
+        }
+        if !entries.is_empty() {
+            let keep = (selected.max(0) as usize).min(entries.len() - 1);
+            SendMessageW(list, LB_SETCURSEL, Some(WPARAM(keep)), None);
+        }
+    }
+}
+
+fn fill_lists(window: HWND, view: &View) {
+    fill_list(control(window, ID_EXCEPTIONS), &view.excluded.iter().map(String::as_str).collect::<Vec<_>>());
+    OPEN_SHOWN.with(|o| *o.borrow_mut() = view.open.iter().map(|(exe, _)| exe.clone()).collect());
+    fill_list(control(window, ID_OPEN), &view.open.iter().map(|(_, label)| label.as_str()).collect::<Vec<_>>());
+    unsafe {
+        let _ = EnableWindow(control(window, ID_REMOVE), !view.excluded.is_empty());
+        let _ = EnableWindow(control(window, ID_ADD_OPEN), !view.open.is_empty());
     }
 }
 
@@ -284,45 +317,24 @@ fn commit_numbers(window: HWND) {
     if with_app(|app| for (key, value) in &changes { app.change_setting(key, value); }).is_some() { refresh(window); }
 }
 
-fn message_font(dpi: u32) -> HFONT {
-    let mut metrics = NONCLIENTMETRICSW { cbSize: std::mem::size_of::<NONCLIENTMETRICSW>() as u32, ..Default::default() };
-    let ok = unsafe { SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS.0, metrics.cbSize, Some(&mut metrics as *mut _ as *mut _), 0, dpi) }.is_ok();
-    if !ok { return HFONT::default(); }
-    unsafe { CreateFontIndirectW(&metrics.lfMessageFont) }
-}
-
 /// Moves every control to its place for `dpi` and gives it the matching font.
 pub(super) fn arrange(window: HWND, dpi: u32) {
-    let font = message_font(dpi);
-    let old = FONT.with(|f| f.replace(font));
-    for (id, r, _) in layout(dpi).1 {
-        let item = control(window, id);
-        unsafe {
-            SendMessageW(item, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
-            let _ = SetWindowPos(item, None, r.x, r.y, r.w, r.h, SWP_NOZORDER | SWP_NOACTIVATE);
-        }
-    }
-    if !old.is_invalid() { unsafe { let _ = DeleteObject(old.into()); } }
+    ui::arrange(window, layout(dpi).1.into_iter().map(|(id, r, _)| (id, r)), &[ID_ABOUT_TITLE, ID_HELP_TITLE], dpi, &FONT);
 }
 
-fn window_size(dpi: u32) -> (i32, i32) {
-    let ((w, h), _) = layout(dpi);
-    let mut r = RECT { left: 0, top: 0, right: w, bottom: h };
-    unsafe { let _ = AdjustWindowRectExForDpi(&mut r, STYLE, false, WINDOW_EX_STYLE(0), dpi); }
-    (r.right - r.left, r.bottom - r.top)
-}
+fn window_size(dpi: u32) -> (i32, i32) { ui::window_size(layout(dpi).0, STYLE, dpi) }
 
 pub(super) const STYLE: WINDOW_STYLE = WINDOW_STYLE(WS_OVERLAPPED.0 | WS_CAPTION.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0 | WS_CLIPCHILDREN.0);
 
 /// Creates the window and its controls without showing it.
-pub(super) fn create(x: i32, y: i32, dpi: u32) -> Option<HWND> {
+pub(super) fn create(x: i32, y: i32, dpi: u32, dark: bool) -> Option<HWND> {
     unsafe {
         let instance = GetModuleHandleW(None).ok()?;
         let class = w!("TileworkSettings");
         let _ = InitCommonControlsEx(&INITCOMMONCONTROLSEX { dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32, dwICC: ICC_TAB_CLASSES });
         RegisterClassW(&WNDCLASSW {
             lpfnWndProc: Some(window_proc), hInstance: instance.into(), lpszClassName: class,
-            hbrBackground: GetSysColorBrush(COLOR_WINDOW), hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
             // Resource 1 is the program icon.
             hIcon: LoadIconW(Some(instance.into()), PCWSTR(std::ptr::without_provenance(1))).unwrap_or_default(),
             ..Default::default()
@@ -330,25 +342,16 @@ pub(super) fn create(x: i32, y: i32, dpi: u32) -> Option<HWND> {
         let (w, h) = window_size(dpi);
         let window = CreateWindowExW(WINDOW_EX_STYLE(0), class, w!("Tilework settings"), STYLE, x, y, w, h, None, None, Some(instance.into()), None)
             .map_err(|e| log(&format!("could not create the settings window: {e}"))).ok()?;
-        let add = |id: usize, class: PCWSTR, text: &str, style: u32, extended: WINDOW_EX_STYLE| {
-            let text = wide(text);
-            let style = WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | WS_CLIPSIBLINGS.0 | style);
-            if let Err(e) = CreateWindowExW(extended, class, PCWSTR(text.as_ptr()), style, 0, 0, 0, 0, Some(window), Some(HMENU(std::ptr::without_provenance_mut(id))), Some(instance.into()), None) {
-                log(&format!("could not create a settings control: {e}"));
-            }
-        };
-        const CENTERED: u32 = 0x0200; // SS_CENTERIMAGE
-        const NOPREFIX: u32 = 0x0080; // SS_NOPREFIX
+        let ui = Builder { window };
         let plain = WINDOW_EX_STYLE(0);
-        let button = |id, text| add(id, w!("BUTTON"), text, WS_TABSTOP.0, plain);
-        let check = |id, text| add(id, w!("BUTTON"), text, WS_TABSTOP.0 | BS_AUTOCHECKBOX as u32, plain);
-        let label = |id, text: &str| add(id, w!("STATIC"), text, CENTERED | NOPREFIX, plain);
+        let button = |id, text| ui.button(id, text);
+        let check = |id, text| ui.check(id, text);
+        let label = |id, text: &str| ui.label(id, text);
 
         check(ID_FOLLOW, "Focus the window under the mouse");
         for (i, (_, text, ..)) in NUMBERS.iter().enumerate() {
             label(ID_NUMBER_LABEL + i, text);
-            add(ID_NUMBER + i, w!("EDIT"), "", WS_TABSTOP.0 | ES_NUMBER as u32 | ES_AUTOHSCROLL as u32, WS_EX_CLIENTEDGE);
-            SendMessageW(control(window, ID_NUMBER + i), EM_SETLIMITTEXT, Some(WPARAM(5)), None);
+            ui.edit(ID_NUMBER + i, ES_NUMBER as u32, 5);
             label(ID_NUMBER_HINT + i, &number_hint(i));
         }
         check(ID_CHECK_UPDATES, "Check for updates once a day (default: on)");
@@ -359,27 +362,42 @@ pub(super) fn create(x: i32, y: i32, dpi: u32) -> Option<HWND> {
         label(ID_RESET_NOTE, "Includes the shortcuts. The list of programs that are not tiled is kept.");
 
         label(ID_EXCEPTIONS_INTRO, "Windows of these programs are never tiled.");
-        add(ID_EXCEPTIONS, w!("LISTBOX"), "", WS_TABSTOP.0 | WS_VSCROLL.0 | LBS_NOINTEGRALHEIGHT as u32 | LBS_NOTIFY as u32, WS_EX_CLIENTEDGE);
+        label(ID_EXCLUDED_LABEL, "Not tiled:");
+        ui.list(ID_EXCEPTIONS);
         button(ID_REMOVE, "Tile again");
-        label(ID_ADD_LABEL, "Add a program:");
-        add(ID_ADD_NAME, w!("EDIT"), "", WS_TABSTOP.0 | ES_AUTOHSCROLL as u32, WS_EX_CLIENTEDGE);
-        SendMessageW(control(window, ID_ADD_NAME), EM_SETLIMITTEXT, Some(WPARAM(260)), None);
-        button(ID_ADD, "Don't tile it");
-        label(ID_ADD_HINT, "Type its file name, for example calc.exe. You can also use \"Don't tile\" in the menu of the Tilework icon.");
+        label(ID_OPEN_LABEL, "Open now:");
+        ui.list(ID_OPEN);
+        button(ID_ADD_OPEN, "Don't tile it");
+        label(ID_ADD_LABEL, "Or type a file name:");
+        ui.edit(ID_ADD_NAME, 0, 260);
+        button(ID_ADD, "Add");
+        label(ID_ADD_HINT, "For a program that is not open, type its file name, for example calc.exe.");
 
-        add(ID_INTRO, w!("STATIC"), SHORTCUT_INTRO, NOPREFIX, plain);
+        label(ID_ABOUT_TITLE, concat!("Tilework ", env!("CARGO_PKG_VERSION")));
+        label(ID_ABOUT_TEXT, "Automatic window tiling for Windows. Free and open source (MIT license).");
+        button(ID_ABOUT_UPDATE, "Check for updates");
+        button(ID_ABOUT_PROJECT, "Project on GitHub");
+        button(ID_ABOUT_RELEASES, "All releases");
+        ui.paragraph(ID_ABOUT_NOTE, "");
+        label(ID_HELP_TITLE, "If something goes wrong");
+        ui.paragraph(ID_HELP_TEXT, HELP_TEXT);
+        button(ID_ABOUT_LOGS, "Open log folder");
+        button(ID_ABOUT_ISSUE, "Report a problem");
+        label(ID_ABOUT_PATH, "");
+
+        ui.add(ID_INTRO, w!("STATIC"), SHORTCUT_INTRO, 0x0080, plain);
         for (i, action) in ACTIONS.iter().enumerate() {
             label(ID_LABEL + i, action.label());
             button(ID_ROW + i * 3, "");
             button(ID_ROW + i * 3 + 1, "Clear");
             button(ID_ROW + i * 3 + 2, "Default");
-            add(ID_STATUS + i, w!("STATIC"), "", NOPREFIX, plain);
+            ui.add(ID_STATUS + i, w!("STATIC"), "", 0x0080, plain);
         }
         button(ID_RESET_KEYS, "Reset shortcuts to defaults");
         button(ID_CANCEL, "Close");
 
         // Only the row of page names; the pages lie directly on the window.
-        add(ID_TABS, w!("SysTabControl32"), "", WS_TABSTOP.0, plain);
+        ui.add(ID_TABS, w!("SysTabControl32"), "", WS_TABSTOP.0, plain);
         for (i, name) in PAGES.iter().enumerate() {
             let mut text = wide(name);
             let item = TCITEMW { mask: TCIF_TEXT, pszText: windows::core::PWSTR(text.as_mut_ptr()), ..Default::default() };
@@ -387,42 +405,36 @@ pub(super) fn create(x: i32, y: i32, dpi: u32) -> Option<HWND> {
         }
         arrange(window, dpi);
         show_page(window, 0);
+        ui::apply_theme(window, dark);
         Some(window)
     }
 }
 
-/// Opens the window on the monitor under the cursor, or brings the open one forward.
-pub(super) fn open() {
+/// Opens the window on the monitor under the cursor, or brings the open one forward, showing
+/// `page` when one is asked for.
+pub(super) fn open(page: Option<usize>) {
     // Picks up edits made to the settings file by hand.
     with_app(|app| app.reload_settings());
     let existing = WINDOW.with(Cell::get);
     if !existing.is_invalid() {
         refresh(existing);
+        if let Some(page) = page { show_page(existing, page); }
         unsafe { let _ = ShowWindow(existing, SW_RESTORE); let _ = SetForegroundWindow(existing); }
         return;
     }
-    let (work, dpi) = unsafe {
-        let mut pt = POINT::default();
-        let _ = GetCursorPos(&mut pt);
-        let monitor = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
-        let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-        let _ = GetMonitorInfoW(monitor, &mut info);
-        let (mut x, mut y) = (96u32, 96u32);
-        let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut x, &mut y);
-        let r = info.rcWork;
-        (Rect::new(r.left, r.top, r.right - r.left, r.bottom - r.top), x)
-    };
+    let (work, dpi) = ui::cursor_monitor();
     let dpi = fitting_dpi(dpi, work);
     let (w, h) = window_size(dpi);
-    let Some(window) = create(work.x + (work.w - w) / 2, work.y + ((work.h - h) / 2).max(0), dpi) else { return };
+    let Some(window) = create(work.x + (work.w - w) / 2, work.y + ((work.h - h) / 2).max(0), dpi, ui::system_dark()) else { return };
     WINDOW.with(|c| c.set(window));
     // A shortcut refused at start-up may be free by now.
     with_app(|app| app.register_hotkeys());
     refresh(window);
+    if let Some(page) = page { show_page(window, page); }
     unsafe {
         let _ = ShowWindow(window, SW_SHOW);
         let _ = SetForegroundWindow(window);
-        let _ = SetFocus(Some(control(window, ID_FOLLOW)));
+        let _ = SetFocus(Some(control(window, if page.is_some() { ID_TABS } else { ID_FOLLOW })));
     }
 }
 
@@ -529,8 +541,16 @@ unsafe extern "system" fn keyboard_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LR
     if swallow { LRESULT(1) } else { unsafe { CallNextHookEx(None, code, wp, lp) } }
 }
 
-fn checked(window: HWND, id: usize) -> bool {
-    unsafe { SendMessageW(control(window, id), BM_GETCHECK, None, None).0 == 1 }
+fn about(window: HWND, what: About) {
+    if let Some(note) = with_app(|app| app.about(what)) { set_text(window, ID_ABOUT_NOTE, &note); }
+}
+
+/// "Don't tile it" for the program selected among the open ones.
+fn exclude_selected(window: HWND) {
+    let index = unsafe { SendMessageW(control(window, ID_OPEN), LB_GETCURSEL, None, None).0 };
+    let Some(exe) = usize::try_from(index).ok().and_then(|i| OPEN_SHOWN.with(|o| o.borrow().get(i).cloned())) else { return };
+    with_app(|app| app.set_excluded(&exe, true));
+    refresh(window);
 }
 
 fn command(window: HWND, id: usize) {
@@ -541,6 +561,7 @@ fn command(window: HWND, id: usize) {
             let focused_id = unsafe { GetDlgCtrlID(focused) } as usize;
             if (ID_NUMBER..ID_NUMBER + NUMBERS.len()).contains(&focused_id) { commit_numbers(window); }
             else if focused_id == ID_ADD_NAME { command(window, ID_ADD); }
+            else if focused_id == ID_OPEN { exclude_selected(window); }
             else if focused_id != ID_EXCEPTIONS && focused_id != ID_TABS { unsafe { SendMessageW(focused, BM_CLICK, None, None); } }
         }
         ID_CANCEL => {
@@ -555,12 +576,9 @@ fn command(window: HWND, id: usize) {
         }
         ID_AUTOSTART => {
             let on = checked(window, id);
-            let result = with_app(|app| app.p.set_autostart(on));
+            let result = with_app(|app| app.set_autostart(on));
             refresh(window);
-            if let Some(Err(e)) = result {
-                log(&e);
-                set_text(window, ID_AUTOSTART_NOTE, "Windows did not accept the change. The log has the details.");
-            }
+            if result == Some(false) { set_text(window, ID_AUTOSTART_NOTE, "Windows did not accept the change. The log has the details."); }
         }
         ID_RESET_ALL => {
             with_app(|app| app.reset_settings());
@@ -577,6 +595,12 @@ fn command(window: HWND, id: usize) {
             if with_app(|app| app.add_exception(&name)) == Some(true) { set_text(window, ID_ADD_NAME, ""); }
             refresh(window);
         }
+        ID_ADD_OPEN => exclude_selected(window),
+        ID_ABOUT_UPDATE => { with_app(|app| app.check_now()); }
+        ID_ABOUT_PROJECT => about(window, About::Project),
+        ID_ABOUT_RELEASES => about(window, About::Releases),
+        ID_ABOUT_LOGS => about(window, About::LogFolder),
+        ID_ABOUT_ISSUE => about(window, About::Issues),
         ID_RESET_KEYS => {
             stop_capture();
             with_app(|app| app.reset_hotkeys());
@@ -598,12 +622,22 @@ fn command(window: HWND, id: usize) {
     }
 }
 
+fn tone(id: usize) -> Tone {
+    if (ID_STATUS..ID_STATUS + COUNT).contains(&id) && PROBLEMS.with(Cell::get) & (1 << (id - ID_STATUS)) != 0 { return Tone::Problem; }
+    let hint = (ID_NUMBER_HINT..ID_NUMBER_HINT + NUMBERS.len()).contains(&id) || matches!(id, ID_AUTOSTART_NOTE | ID_RESET_NOTE | ID_ADD_HINT | ID_ABOUT_PATH);
+    if hint { Tone::Hint } else { Tone::Normal }
+}
+
 unsafe extern "system" fn window_proc(window: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    callback_guard(|| match msg {
+    callback_guard(|| {
+        if let Some(result) = ui::theme_message(window, msg, wp, lp, tone) { return result; }
+        match msg {
         WM_COMMAND => {
             let (id, code) = (wp.0 & 0xFFFF, ((wp.0 >> 16) & 0xFFFF) as u32);
             if (ID_NUMBER..ID_NUMBER + NUMBERS.len()).contains(&id) {
                 if code == EN_KILLFOCUS { commit_numbers(window); }
+            } else if id == ID_OPEN && code == LBN_DBLCLK {
+                exclude_selected(window);
             } else if code == 0 {
                 // Button clicks; other controls report other codes.
                 command(window, id);
@@ -617,20 +651,13 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wp: WPARAM, lp: LP
             if header.idFrom == ID_TABS && header.code == TCN_SELCHANGE { show_page(window, current_page(window)); }
             LRESULT(0)
         }
-        WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => unsafe {
-            let dc = HDC(wp.0 as *mut _);
-            let id = GetDlgCtrlID(HWND(lp.0 as *mut _)) as usize;
-            let problem = (ID_STATUS..ID_STATUS + COUNT).contains(&id) && PROBLEMS.with(Cell::get) & (1 << (id - ID_STATUS)) != 0;
-            let hint = (ID_NUMBER_HINT..ID_NUMBER_HINT + NUMBERS.len()).contains(&id) || matches!(id, ID_AUTOSTART_NOTE | ID_RESET_NOTE | ID_ADD_HINT);
-            SetTextColor(dc, COLORREF(if problem { 0x0000_00C0 } else { GetSysColor(if hint { COLOR_GRAYTEXT } else { COLOR_WINDOWTEXT }) }));
-            SetBkMode(dc, TRANSPARENT);
-            LRESULT(GetSysColorBrush(COLOR_WINDOW).0 as isize)
-        },
         WM_ACTIVATE => {
             if wp.0 & 0xFFFF == WA_INACTIVE as usize {
                 LAST_FOCUS.with(|f| f.set(unsafe { GetFocus() }));
                 stop_capture();
             } else {
+                // Programs opened or closed meanwhile.
+                if let Some(view) = with_app(|app| app.settings_view()) { fill_lists(window, &view); }
                 let last = LAST_FOCUS.with(Cell::get);
                 if !last.is_invalid() { unsafe { let _ = SetFocus(Some(last)); } }
             }
@@ -646,10 +673,10 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wp: WPARAM, lp: LP
             stop_capture();
             if WINDOW.with(Cell::get) == window { WINDOW.with(|w| w.set(HWND::default())); }
             LAST_FOCUS.with(|f| f.set(HWND::default()));
-            let font = FONT.with(|f| f.replace(HFONT::default()));
-            if !font.is_invalid() { unsafe { let _ = DeleteObject(font.into()); } }
+            ui::release_fonts(&FONT);
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(window, msg, wp, lp) },
+        }
     })
 }

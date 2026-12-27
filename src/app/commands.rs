@@ -3,7 +3,14 @@
 
 use super::*;
 use super::memory::Memory;
+use crate::config::is_store_host;
 use crate::hotkeys::{Action, Binding, Direction, Status, ACTIONS};
+
+const PROJECT_URL: &str = "https://github.com/Jas0nOW/Tilework";
+
+/// What the buttons of the About page open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum About { Project, Releases, Issues, LogFolder }
 
 /// Only a window added this recently gives way when minimum sizes do not fit.
 const NEWCOMER: Duration = Duration::from_secs(30);
@@ -101,6 +108,7 @@ impl<P: Win> App<P> {
 
     /// Everything back to the defaults except the list of programs, which is the user's own.
     pub(super) fn reset_settings(&mut self) {
+        self.reload_settings();
         let new = Config { excluded: self.cfg.excluded.clone(), ..Config::default() };
         let text = new.to_text();
         let keys: Vec<(&str, &str)> = text.lines().filter(|l| !l.starts_with('#')).filter_map(|l| l.split_once('=')).collect();
@@ -122,6 +130,58 @@ impl<P: Win> App<P> {
         if old.hotkeys != self.cfg.hotkeys { self.register_hotkeys(); }
     }
 
+    /// Starts Tilework with Windows, or no longer. False when Windows refused.
+    pub(super) fn set_autostart(&mut self, on: bool) -> bool {
+        match self.p.set_autostart(on) {
+            Ok(()) => { log(if on { "autostart entry registered" } else { "autostart entry removed" }); true }
+            Err(e) => { log(&e); false }
+        }
+    }
+
+    pub(super) fn check_now(&self) { check_update_async(self.main, UpdateCheck::Manual); }
+
+    pub(super) fn log_folder(&self) -> Option<String> {
+        self.config_path.as_ref().and_then(|p| p.parent()).map(|p| p.display().to_string())
+    }
+
+    /// Opens a page or folder of the About page. Returns what to tell the user when nothing was
+    /// opened. An elevated Tilework opens nothing, so no browser ever runs as administrator.
+    pub(super) fn about(&mut self, what: About) -> String {
+        let target = match what {
+            About::Project => Some(PROJECT_URL.to_string()),
+            About::Releases => Some(crate::setup::RELEASES_URL.to_string()),
+            About::Issues => Some(format!("{PROJECT_URL}/issues")),
+            About::LogFolder => self.log_folder(),
+        };
+        let Some(target) = target else { return "There is no log folder on this system.".to_string() };
+        if self.p.elevated() { return format!("Tilework runs as administrator, so it opens nothing from here. The address is {target}"); }
+        if self.p.open(&target) { String::new() } else { format!("Windows could not open it. The address is {target}") }
+    }
+
+    /// The programs that have a window open and could be kept out of the tiles, as (file name,
+    /// list entry), sorted by the entry.
+    pub(super) fn open_programs(&self) -> Vec<(String, String)> {
+        let current = self.current_desktop();
+        let mut seen = HashSet::new();
+        let mut programs: Vec<(String, String)> = self.p.all_top_level().into_iter()
+            .filter(|&h| self.p.is_listable(h, current))
+            .filter_map(|h| {
+                let exe = self.p.exe_name(h);
+                if exe.is_empty() || is_store_host(&exe) || exe.eq_ignore_ascii_case("tilework.exe")
+                    || self.excludes(&exe) || !seen.insert(exe.to_lowercase()) { return None; }
+                let name = self.p.friendly_name(h);
+                let label = if name.is_empty() || name.eq_ignore_ascii_case(&exe) || name.eq_ignore_ascii_case(program_name(&exe)) {
+                    exe.clone()
+                } else {
+                    format!("{} ({exe})", clean_text(&name, 32))
+                };
+                Some((exe, label))
+            })
+            .collect();
+        programs.sort_by_cached_key(|(_, label)| label.to_lowercase());
+        programs
+    }
+
     pub(super) fn notify_user(&mut self, title: &str, text: &str) {
         self.notice = Some(text.to_string());
         self.show_balloon(title, text);
@@ -130,9 +190,10 @@ impl<P: Win> App<P> {
     /// The program the tray menu offers to exclude: the one the user was in last, since opening the
     /// menu moves the focus to the taskbar.
     pub(super) fn menu_target(&self) -> Option<Target> {
-        let hwnd = self.last_app.filter(|h| self.p.all_top_level().contains(h))?;
+        let current = self.current_desktop();
+        let hwnd = self.last_app.filter(|&h| self.p.all_top_level().contains(&h) && self.p.desktop_id(h) == current)?;
         let exe = self.p.exe_name(hwnd);
-        if exe.is_empty() { return None; }
+        if exe.is_empty() || is_store_host(&exe) { return None; }
         Some(Target { hwnd, excluded: self.excludes(&exe), floating: self.user_floating.contains(&hwnd), exe })
     }
 
@@ -149,13 +210,23 @@ impl<P: Win> App<P> {
         if !tiled_here || self.p.is_minimized(h) || self.p.is_maximized(h) || self.p.is_fullscreen(h) || self.p.is_hung(h) { return; }
         let area = self.p.monitor_of(h).1;
         if area.w <= 0 || area.h <= 0 { return; }
-        let target = release_rect(area, original);
+        let mut target = release_rect(area, original);
+        // Releasing has to be visible: after a restart the place from before tiling is unknown and
+        // the window's first rectangle is its tile.
+        let near = crate::tree::scaled(32, self.p.monitor_dpi(self.p.monitor_of(h).0));
+        if self.p.visible_rect(h).is_some_and(|now| [now.x - target.x, now.y - target.y, now.right() - target.right(), now.bottom() - target.bottom()]
+            .iter().all(|d| d.abs() <= near)) {
+            target = release_rect(area, None);
+        }
         if !self.p.place(h, target) { log(&format!("could not release {h:x}")); }
     }
 
     /// Adds or removes a program from the exceptions, saves it and applies it at once.
     pub(super) fn set_excluded(&mut self, exe: &str, excluded: bool) {
-        if exe.is_empty() || excluded == self.excludes(exe) { return; }
+        if exe.is_empty() || excluded && is_store_host(exe) { return; }
+        // The file may have been edited by hand since it was read.
+        self.reload_settings();
+        if excluded == self.excludes(exe) { return; }
         let mut list = self.cfg.excluded.clone();
         if excluded { list.push(exe.to_string()); } else { list.retain(|e| e.to_lowercase() != exe.to_lowercase()); }
         self.save_settings(&[("excluded_programs", &list.join("|"))]);
@@ -168,9 +239,10 @@ impl<P: Win> App<P> {
     /// was typed.
     pub(super) fn add_exception(&mut self, typed: &str) -> bool {
         let name = typed.trim().trim_matches('"');
-        let name = name.rsplit(['\\', '/']).next().unwrap_or("");
+        let name = name.rsplit(['\\', '/']).next().unwrap_or("").trim_end_matches('.');
         if name.is_empty() || name.chars().any(|c| c.is_control() || "<>:|?*\"".contains(c)) { return false; }
-        let name = if name.contains('.') { name.to_string() } else { format!("{name}.exe") };
+        let name = if name.to_lowercase().ends_with(".exe") { name.to_string() } else { format!("{name}.exe") };
+        if is_store_host(&name) { return false; }
         self.set_excluded(&name, true);
         true
     }
@@ -399,9 +471,10 @@ impl<P: Win> App<P> {
         }
     }
 
-    /// After a display change merged or moved trees, gives each monitor its remembered order back.
-    pub(super) fn arrange_as_remembered(&mut self) {
-        let surfaces: Vec<SurfaceKey> = self.surfaces.keys().copied().collect();
+    /// Gives a monitor that came back its remembered order. Where windows were all along, the
+    /// newest arrangement stays, whatever happened to the work area.
+    pub(super) fn arrange_as_remembered(&mut self, stayed: &HashSet<SurfaceKey>) {
+        let surfaces: Vec<SurfaceKey> = self.surfaces.keys().copied().filter(|k| !stayed.contains(k)).collect();
         for key in surfaces {
             let windows = self.identities(self.surfaces[&key].tree.leaves());
             let area = self.surfaces[&key].area;

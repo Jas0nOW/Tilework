@@ -4,12 +4,15 @@
 mod commands;
 mod memory;
 mod settings_ui;
+mod ui;
+mod welcome;
+pub(crate) use welcome::SEEN_KEY as INTRO_SEEN_KEY;
 #[cfg(test)]
 mod feature_tests;
 
 use crate::config::Config;
 use crate::hotkeys::{Action, Status};
-use commands::{menu_text, program_name, Target};
+use commands::{menu_text, program_name, About, Target};
 use memory::Memory;
 use crate::platform::{hwnd_of, id_of, managed_snap, prepare_snap_recovery, restore_owned_snap, Platform, SurfaceKey, Win};
 use std::time::{Duration, Instant};
@@ -44,24 +47,16 @@ const TIMER_HOVER: usize = 4;
 const TIMER_UPDATE: usize = 5;
 const MENU_TOGGLE: usize = 1;
 const MENU_EXIT: usize = 2;
-const MENU_AUTOSTART: usize = 4;
 const MENU_CHECK_UPDATE: usize = 5;
 const MENU_RESTART_ADMIN: usize = 6;
 const MENU_ADMIN_INFO: usize = 7;
 const MENU_INSTALL_UPDATE: usize = 8;
-const MENU_AUTO_UPDATE: usize = 9;
-const MENU_FFM_OFF: usize = 10;
-const MENU_FFM_BASE: usize = 20;
-const MENU_BORDER_BASE: usize = 40;
 const MENU_EXCLUDE: usize = 60;
 const MENU_FLOAT: usize = 61;
 const MENU_EQUALISE: usize = 62;
 const MENU_SETTINGS: usize = 63;
-const MENU_UNEXCLUDE_BASE: usize = 100;
-/// More exceptions than this are edited in the settings file.
-const MENU_UNEXCLUDE_LIMIT: usize = 40;
-const FFM_PRESETS: [u64; 5] = [150, 300, 500, 800, 1200];
-const BORDER_PRESETS: [i32; 5] = [1, 2, 3, 4, 6];
+const MENU_HELP: usize = 64;
+const MENU_ABOUT: usize = 65;
 /// Width the frame is painted with; the window procedure has no access to the settings.
 static BORDER_PX: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(2);
 /// Line width of the drag preview, scaled to the monitor under the cursor.
@@ -344,23 +339,36 @@ pub fn message_box(title: &str, text: &str) {
     unsafe { MessageBoxW(None, PCWSTR(text.as_ptr()), PCWSTR(title.as_ptr()), MB_OK | MB_ICONWARNING | MB_SETFOREGROUND); }
 }
 
-fn make_icon(on: bool) -> HICON {
-    const N: usize = 32;
-    let (r, g, b) = if on { (46u8, 204u8, 113u8) } else { (130u8, 130u8, 130u8) };
+const ICON_PX: usize = 32;
+
+/// The tray picture as ARGB pixels. On: a green frame split into tiles. Off: the frame alone in
+/// grey, struck through, so the state is visible without telling the colours apart.
+fn icon_pixels(on: bool) -> Vec<u32> {
+    const N: usize = ICON_PX;
+    let glyph: u32 = if on { 0xFF2E_CC71 } else { 0xFF8C_8C8C };
     let mut px = vec![0u32; N * N];
     for y in 0..N {
         for x in 0..N {
             let frame = !(3..N - 3).contains(&x) || !(3..N - 3).contains(&y);
             let vline = (15..17).contains(&x) && y < N / 2 + 1;
             let hline = (N / 2 - 1..N / 2 + 1).contains(&y) && x >= 15;
-            if frame || vline || hline {
-                px[y * N + x] = 0xFF00_0000 | (r as u32) << 16 | (g as u32) << 8 | b as u32;
+            if frame || on && (vline || hline) { px[y * N + x] = glyph; }
+            // The strike from bottom left to top right, with a clear gap around it.
+            if !on {
+                let off = (x + y).abs_diff(N - 1);
+                if off <= 3 { px[y * N + x] = 0xFFE8_5A4A; } else if off <= 6 { px[y * N + x] = 0; }
             }
         }
     }
+    px
+}
+
+fn make_icon(on: bool) -> HICON {
+    const N: i32 = ICON_PX as i32;
+    let px = icon_pixels(on);
     unsafe {
-        let color = CreateBitmap(N as i32, N as i32, 1, 32, Some(px.as_ptr() as *const c_void));
-        let mask = CreateBitmap(N as i32, N as i32, 1, 1, None);
+        let color = CreateBitmap(N, N, 1, 32, Some(px.as_ptr() as *const c_void));
+        let mask = CreateBitmap(N, N, 1, 1, None);
         let info = ICONINFO { fIcon: true.into(), xHotspot: 0, yHotspot: 0, hbmMask: mask, hbmColor: color };
         let icon = CreateIconIndirect(&info).unwrap_or_default();
         let _ = DeleteObject(color.into());
@@ -521,7 +529,9 @@ impl<P: Win> App<P> {
                 let mut trial = self.surfaces.get(&key).map_or_else(Tree::new, |s| s.tree.clone());
                 trial.dpi = dpi;
                 trial.mins = minima.clone();
-                if !trial.add(h, area, focused) || trial.violations(area) > 0 { continue; }
+                // Older windows may already be too small; only what this one adds counts.
+                let before = trial.violations(area);
+                if !trial.add(h, area, focused) || trial.violations(area) > before { continue; }
                 self.yielded.remove(&h);
             }
             let ident = self.identity(h);
@@ -793,6 +803,7 @@ impl<P: Win> App<P> {
         self.cancel_drag();
         let tops = self.p.all_top_level();
         let old = std::mem::take(&mut self.surfaces);
+        let stayed: HashSet<SurfaceKey> = old.keys().copied().collect();
         let mut old: Vec<_> = old.into_iter().collect();
         old.sort_by_key(|(old_key, surface)| {
             !surface.tree.leaves().into_iter().find(|h| tops.contains(h))
@@ -808,7 +819,7 @@ impl<P: Win> App<P> {
                 for h in surface.tree.leaves() { existing.tree.add(h, area, None); }
             } else { self.surfaces.insert(key, surface); }
         }
-        self.arrange_as_remembered();
+        self.arrange_as_remembered(&stayed);
         self.reconcile(true);
     }
 
@@ -1060,14 +1071,18 @@ impl<P: Win> App<P> {
         self.focus_border.hide();
     }
 
+    fn tray_tip(&self) -> String {
+        let tip = if self.shown == 0 { "Tilework: paused (desktop identity unavailable)" }
+            else if self.desktop_on(self.shown) { "Tilework: ON for this desktop (click to turn off)" }
+            else { "Tilework: OFF for this desktop (click to turn on)" };
+        if self.p.elevated() { format!("{tip} (Administrator)") } else { tip.to_string() }
+    }
+
     fn tray_data(&self) -> NOTIFYICONDATAW {
         let mut nid = NOTIFYICONDATAW { cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32, hWnd: self.main, uID: 1, uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP, uCallbackMessage: WM_TRAY, ..Default::default() };
         let on = self.shown != 0 && self.desktop_on(self.shown);
         nid.hIcon = if on { self.icon_on } else { self.icon_off };
-        let tip = if self.shown == 0 { "Tilework: paused (desktop identity unavailable)" }
-            else if on { "Tilework: ON for this desktop (click to turn off)" }
-            else { "Tilework: OFF for this desktop (click to turn on)" };
-        let tip = if crate::platform::self_elevated() { format!("{tip} (Administrator)") } else { tip.to_string() };
+        let tip = self.tray_tip();
         for (i, c) in tip.encode_utf16().take(127).enumerate() {
             nid.szTip[i] = c;
         }
@@ -1121,39 +1136,9 @@ impl<P: Win> App<P> {
         unsafe {
             match cmd {
                 MENU_TOGGLE => app.toggle(),
-                MENU_AUTOSTART => {
-                    let enabled = app.p.autostart() != Some(true);
-                    match app.p.set_autostart(enabled) {
-                        Ok(()) => log(if enabled { "autostart entry registered" } else { "autostart entry removed" }),
-                        Err(e) => {
-                            log(&e);
-                            return Some(MenuFollowUp::AutostartError(e));
-                        }
-                    }
-                }
                 MENU_CHECK_UPDATE => check_update_async(app.main, UpdateCheck::Manual),
                 MENU_INSTALL_UPDATE => install_available_update(app.main),
-                MENU_AUTO_UPDATE => {
-                    app.cfg.check_updates = !app.cfg.check_updates;
-                    app.save_settings(&[("check_updates", if app.cfg.check_updates { "true" } else { "false" })]);
-                }
                 MENU_RESTART_ADMIN => return Some(MenuFollowUp::RestartAsAdministrator(app.filter.clone())),
-                MENU_FFM_OFF => {
-                    app.cfg.focus_follows_mouse = false;
-                    app.save_settings(&[("focus_follows_mouse", "false")]);
-                }
-                c if (MENU_FFM_BASE..MENU_FFM_BASE + FFM_PRESETS.len()).contains(&c) => {
-                    app.cfg.focus_follows_mouse = true;
-                    app.cfg.focus_delay_ms = FFM_PRESETS[c - MENU_FFM_BASE];
-                    app.save_settings(&[("focus_follows_mouse", "true"), ("focus_delay_ms", &app.cfg.focus_delay_ms.to_string())]);
-                    log(&format!("focus follows mouse after {} ms", app.cfg.focus_delay_ms));
-                }
-                c if (MENU_BORDER_BASE..MENU_BORDER_BASE + BORDER_PRESETS.len()).contains(&c) => {
-                    app.cfg.border_width = BORDER_PRESETS[c - MENU_BORDER_BASE];
-                    app.save_settings(&[("border_width", &app.cfg.border_width.to_string())]);
-                    app.apply_border_width();
-                    log(&format!("window border {} px", app.cfg.border_width));
-                }
                 MENU_EXCLUDE => if let Some(target) = app.menu_target.take() {
                     app.set_excluded(&target.exe, !target.excluded);
                     // The window the user was in comes back to the front.
@@ -1166,9 +1151,8 @@ impl<P: Win> App<P> {
                 },
                 MENU_EQUALISE => app.equalise(),
                 MENU_SETTINGS => return Some(MenuFollowUp::Settings),
-                c if (MENU_UNEXCLUDE_BASE..MENU_UNEXCLUDE_BASE + MENU_UNEXCLUDE_LIMIT).contains(&c) => {
-                    if let Some(exe) = app.cfg.excluded.get(c - MENU_UNEXCLUDE_BASE).cloned() { app.set_excluded(&exe, false); }
-                }
+                MENU_HELP => return Some(MenuFollowUp::Help),
+                MENU_ABOUT => return Some(MenuFollowUp::About),
                 MENU_EXIT => {
                     PostQuitMessage(0);
                 }
@@ -1178,6 +1162,20 @@ impl<P: Win> App<P> {
         // An open settings window follows what was changed in the menu.
         settings_ui::sync(app);
         None
+    }
+
+    fn menu_snapshot(&mut self) -> MenuSnapshot {
+        self.menu_target = self.menu_target();
+        let elevated = self.p.elevated();
+        let update = crate::update::available_tag().map(|tag| {
+            let verb = if elevated { "Update available:" } else if crate::setup::is_running_installed() { "Install update" } else { "Download update" };
+            format!("{verb} {tag}")
+        });
+        MenuSnapshot {
+            main: self.main, on: self.desktop_on(self.shown), target: self.menu_target.clone(),
+            toggle_keys: self.hotkey_text(Action::ToggleTiling), equalise_keys: self.hotkey_text(Action::Equalise),
+            float_keys: self.hotkey_text(Action::ToggleFloat), shortcut_problem: self.hotkey_problems(), update, elevated,
+        }
     }
 
     fn shutdown(&mut self) {
@@ -1347,30 +1345,21 @@ Cancel: not now."), Some(tag), MB_YESNOCANCEL | MB_ICONINFORMATION)
 /// Work that must run after the app borrow ends.
 enum MenuFollowUp {
     Settings,
+    Help,
+    About,
     RestartAsAdministrator(Option<String>),
-    AutostartError(String),
 }
 
 fn show_menu() {
     if MENU_OPEN.with(|m| m.replace(true)) { return; }
-    let snapshot = APP.with(|a| a.try_borrow_mut().ok().and_then(|mut g| g.as_mut().map(|app| {
-        app.menu_target = app.menu_target();
-        MenuSnapshot {
-            cfg: app.cfg.clone(), main: app.main, on: app.desktop_on(app.shown), target: app.menu_target.clone(),
-            toggle_keys: app.hotkey_text(Action::ToggleTiling), equalise_keys: app.hotkey_text(Action::Equalise),
-            float_keys: app.hotkey_text(Action::ToggleFloat), shortcut_problem: app.hotkey_problems(),
-        }
-    })));
+    let snapshot = APP.with(|a| a.try_borrow_mut().ok().and_then(|mut g| g.as_mut().map(|app| app.menu_snapshot())));
     if let Some(snapshot) = snapshot {
-        let main = snapshot.main;
         let cmd = unsafe { build_and_track_menu(&snapshot) };
         let action = APP.with(|a| a.try_borrow_mut().ok().and_then(|mut g| g.as_mut().and_then(|app| app.menu_command(cmd))));
         match action {
-            Some(MenuFollowUp::Settings) => settings_ui::open(),
-            Some(MenuFollowUp::AutostartError(e)) => unsafe {
-                let message = wide(&e);
-                MessageBoxW(Some(main), PCWSTR(message.as_ptr()), w!("Tilework Autostart"), MB_OK | MB_ICONERROR);
-            },
+            Some(MenuFollowUp::Settings) => settings_ui::open(None),
+            Some(MenuFollowUp::About) => settings_ui::open(Some(settings_ui::ABOUT_PAGE)),
+            Some(MenuFollowUp::Help) => welcome::open(welcome::Intro::Welcome),
             // Only a started elevated instance (UAC accepted) may replace this one.
             Some(MenuFollowUp::RestartAsAdministrator(filter)) if restart_as_administrator(filter.as_deref()) => unsafe { PostQuitMessage(0); },
             _ => {}
@@ -1427,7 +1416,6 @@ fn quote_arg(arg: &str) -> String {
 
 /// What the tray menu shows, copied out so the app is free while the menu is open.
 struct MenuSnapshot {
-    cfg: Config,
     main: HWND,
     on: bool,
     target: Option<Target>,
@@ -1435,6 +1423,9 @@ struct MenuSnapshot {
     equalise_keys: Option<String>,
     float_keys: Option<String>,
     shortcut_problem: bool,
+    /// The entry that installs or downloads a newer release, when one is known.
+    update: Option<String>,
+    elevated: bool,
 }
 
 fn with_keys(label: &str, keys: &Option<String>) -> String {
@@ -1462,94 +1453,60 @@ unsafe fn append(menu: HMENU, flags: MENU_ITEM_FLAGS, id: usize, label: &str) {
     if let Err(e) = unsafe { AppendMenuW(menu, flags, id, PCWSTR(label.as_ptr())) } { log(&format!("could not append tray menu item: {e}")); }
 }
 
+/// One line of the tray menu.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum MenuItem {
+    Entry { id: usize, label: String, checked: bool, grayed: bool },
+    Separator,
+}
+
+/// The tray menu: what can be done right now. Settings live in the settings window.
+fn menu_items(s: &MenuSnapshot) -> Vec<MenuItem> {
+    let entry = |id, label: String| MenuItem::Entry { id, label, checked: false, grayed: false };
+    let switch = if s.on { "Turn tiling off for this desktop" } else { "Turn tiling on for this desktop" };
+    let mut items = vec![entry(MENU_TOGGLE, with_keys(switch, &s.toggle_keys))];
+    let actions = action_entries(s);
+    if !actions.is_empty() {
+        items.push(MenuItem::Separator);
+        items.extend(actions.into_iter().map(|(id, label, checked)| MenuItem::Entry { id, label, checked, grayed: false }));
+    }
+    items.push(MenuItem::Separator);
+    if let Some(update) = &s.update { items.push(entry(MENU_INSTALL_UPDATE, update.clone())); }
+    items.push(entry(MENU_SETTINGS, if s.shortcut_problem { "Settings... (some shortcuts are not working)" } else { "Settings..." }.to_string()));
+    items.push(entry(MENU_HELP, "Help and shortcuts...".to_string()));
+    items.push(entry(MENU_ABOUT, "About Tilework...".to_string()));
+    items.push(MenuItem::Separator);
+    items.push(if s.elevated {
+        MenuItem::Entry { id: MENU_ADMIN_INFO, label: "Running as administrator".to_string(), checked: false, grayed: true }
+    } else {
+        entry(MENU_RESTART_ADMIN, "Restart as administrator".to_string())
+    });
+    items.push(entry(MENU_EXIT, "Exit Tilework".to_string()));
+    items
+}
+
 unsafe fn build_and_track_menu(snapshot: &MenuSnapshot) -> usize {
-        let (cfg, main, on) = (&snapshot.cfg, snapshot.main, snapshot.on);
-        unsafe {
-            let Ok(menu) = CreatePopupMenu() else { log("could not create tray menu"); return 0; };
-            let Ok(focus_menu) = CreatePopupMenu() else { let _ = DestroyMenu(menu); log("could not create focus menu"); return 0; };
-            let check = |on: bool| if on { MF_STRING | MF_CHECKED } else { MF_STRING };
-            let mut border = None;
-            if let Err(e) = AppendMenuW(focus_menu, check(!cfg.focus_follows_mouse), MENU_FFM_OFF, w!("Off")) { log(&format!("could not append tray menu item: {e}")); }
-            for (i, ms) in FFM_PRESETS.iter().enumerate() {
-                let label = wide(&format!("After {ms} ms{}", if *ms == 300 { " (default)" } else { "" }));
-                let on = cfg.focus_follows_mouse && cfg.focus_delay_ms == *ms;
-                if let Err(e) = AppendMenuW(focus_menu, check(on), MENU_FFM_BASE + i, PCWSTR(label.as_ptr())) { log(&format!("could not append tray menu item: {e}")); }
-            }
-            match CreatePopupMenu() {
-                Ok(border_menu) => {
-                    for (i, px) in BORDER_PRESETS.iter().enumerate() {
-                        let label = wide(&format!("{px} px{}", if *px == 2 { " (default)" } else { "" }));
-                        if let Err(e) = AppendMenuW(border_menu, check(cfg.border_width == *px), MENU_BORDER_BASE + i, PCWSTR(label.as_ptr())) { log(&format!("could not append tray menu item: {e}")); }
-                    }
-                    border = Some(border_menu);
+    let main = snapshot.main;
+    unsafe {
+        let Ok(menu) = CreatePopupMenu() else { log("could not create tray menu"); return 0; };
+        for item in menu_items(snapshot) {
+            match item {
+                MenuItem::Entry { id, label, checked, grayed } => {
+                    let mut flags = MF_STRING;
+                    if checked { flags |= MF_CHECKED; }
+                    if grayed { flags |= MF_GRAYED; }
+                    append(menu, flags, id, &label);
                 }
-                Err(e) => log(&format!("could not create border menu: {e}")),
+                MenuItem::Separator => if let Err(e) = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()) { log(&format!("could not append tray menu item: {e}")); },
             }
-            let label = if on { "Turn tiling off for this desktop" } else { "Turn tiling on for this desktop" };
-            append(menu, MF_STRING, MENU_TOGGLE, &with_keys(label, &snapshot.toggle_keys));
-            for (id, label, checked) in action_entries(snapshot) { append(menu, check(checked), id, &label); }
-            if !cfg.excluded.is_empty() {
-                match CreatePopupMenu() {
-                    Ok(list) => {
-                        for (i, exe) in cfg.excluded.iter().take(MENU_UNEXCLUDE_LIMIT).enumerate() {
-                            append(list, MF_STRING, MENU_UNEXCLUDE_BASE + i, &format!("Tile {} again", menu_text(program_name(exe))));
-                        }
-                        if let Err(e) = AppendMenuW(menu, MF_POPUP, list.0 as usize, w!("Programs that are not tiled")) {
-                            let _ = DestroyMenu(list);
-                            log(&format!("could not append tray menu item: {e}"));
-                        }
-                    }
-                    Err(e) => log(&format!("could not create the exceptions menu: {e}")),
-                }
-            }
-            if let Err(e) = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()) { log(&format!("could not append tray menu item: {e}")); }
-            if let Err(e) = AppendMenuW(menu, MF_POPUP, focus_menu.0 as usize, w!("Focus follows mouse")) {
-                // The parent owns the submenu only after a successful append.
-                let _ = DestroyMenu(focus_menu);
-                log(&format!("could not append tray menu item: {e}"));
-            }
-
-            if let Some(border_menu) = border
-                && let Err(e) = AppendMenuW(menu, MF_POPUP, border_menu.0 as usize, w!("Window border")) {
-                    let _ = DestroyMenu(border_menu);
-                    log(&format!("could not append tray menu item: {e}"));
-            }
-
-            if crate::setup::is_running_installed() {
-                let autostart_on = crate::setup::is_autostart_enabled();
-                if let Err(e) = AppendMenuW(menu, check(autostart_on), MENU_AUTOSTART, w!("Start with Windows")) {
-                    log(&format!("could not append tray menu item: {e}"));
-                }
-            }
-            if let Some(tag) = crate::update::available_tag() {
-                let verb = if crate::platform::self_elevated() { "Update available:" } else if crate::setup::is_running_installed() { "Install update" } else { "Download update" };
-                let label = wide(&format!("{verb} {tag}"));
-                if let Err(e) = AppendMenuW(menu, MF_STRING, MENU_INSTALL_UPDATE, PCWSTR(label.as_ptr())) {
-                    log(&format!("could not append tray menu item: {e}"));
-                }
-            }
-            if let Err(e) = AppendMenuW(menu, MF_STRING, MENU_CHECK_UPDATE, w!("Check for updates...")) {
-                log(&format!("could not append tray menu item: {e}"));
-            }
-            if let Err(e) = AppendMenuW(menu, check(cfg.check_updates), MENU_AUTO_UPDATE, w!("Check for updates automatically")) {
-                log(&format!("could not append tray menu item: {e}"));
-            }
-
-            append(menu, MF_STRING, MENU_SETTINGS, if snapshot.shortcut_problem { "Settings... (some shortcuts are not working)" } else { "Settings..." });
-            if crate::platform::self_elevated() {
-                if let Err(e) = AppendMenuW(menu, MF_STRING | MF_GRAYED, MENU_ADMIN_INFO, w!("Running as administrator")) { log(&format!("could not append tray menu item: {e}")); }
-            } else if let Err(e) = AppendMenuW(menu, MF_STRING, MENU_RESTART_ADMIN, w!("Restart as administrator")) {
-                log(&format!("could not append tray menu item: {e}"));
-            }
-            if let Err(e) = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()) { log(&format!("could not append tray menu item: {e}")); }
-            if let Err(e) = AppendMenuW(menu, MF_STRING, MENU_EXIT, w!("Exit Tilework")) { log(&format!("could not append tray menu item: {e}")); }
-            let mut pt = POINT::default();
-            let _ = GetCursorPos(&mut pt);
-            let _ = SetForegroundWindow(main);
-            let cmd = TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_RETURNCMD, pt.x, pt.y, Some(0), main, None).0 as usize;
-            let _ = DestroyMenu(menu);
-            cmd
         }
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let _ = SetForegroundWindow(main);
+        let cmd = TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_RETURNCMD, pt.x, pt.y, Some(0), main, None).0 as usize;
+        let _ = DestroyMenu(menu);
+        cmd
+    }
 }
 
 unsafe extern "system" fn win_event_proc(_h: HWINEVENTHOOK, event: u32, hwnd: HWND, id_object: i32, id_child: i32, _thread: u32, _time: u32) {
@@ -1757,6 +1714,10 @@ pub fn run(filter: Option<String>) {
     crate::update::remove_leftover_downloads();
     let config_path = Config::path();
     let cfg = Config::load();
+    // Read after `load`, which creates a missing file. A test run with `--filter` stays quiet.
+    let intro = config_path.as_ref().filter(|_| filter.is_none())
+        .and_then(|path| crate::config::read_state(path).ok())
+        .and_then(|text| welcome::intro_due(&text));
     BORDER_PX.store(cfg.border_width, std::sync::atomic::Ordering::Relaxed);
     crate::tree::set_min_zone(cfg.min_zone_width, cfg.min_zone_height);
     unsafe {
@@ -1881,6 +1842,8 @@ pub fn run(filter: Option<String>) {
             }
         });
 
+        if let Some(intro) = intro { welcome::open(intro); }
+
         let mut msg = MSG::default();
         loop {
             let result = GetMessageW(&mut msg, None, 0, 0).0;
@@ -1888,13 +1851,14 @@ pub fn run(filter: Option<String>) {
                 if result < 0 { log("GetMessageW failed"); }
                 break;
             }
-            // The settings window gets dialog keyboard navigation (Tab, arrows, Esc).
-            if settings_ui::dialog_message(&msg) { continue; }
+            // The settings and welcome windows get dialog keyboard navigation (Tab, arrows, Esc).
+            if settings_ui::dialog_message(&msg) || welcome::dialog_message(&msg) { continue; }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
         for hook in hooks { let _ = UnhookWinEvent(hook); }
         settings_ui::close();
+        welcome::close();
         for timer in [TIMER_RECONCILE, TIMER_DRAG, TIMER_POLL, TIMER_HOVER, TIMER_UPDATE] { let _ = KillTimer(Some(main), timer); }
         APP.with(|a| { if let Some(mut app) = a.borrow_mut().take() {
             app.shutdown();
@@ -2242,6 +2206,11 @@ mod scenarios {
         pub(super) registered: RefCell<HashMap<i32, Binding>>,
         pub(super) refused: RefCell<Vec<Binding>>,
         pub(super) autostart: Cell<Option<bool>>,
+        /// Pages and folders opened, and whether this instance runs as administrator.
+        pub(super) opened: RefCell<Vec<String>>,
+        pub(super) elevated: Cell<bool>,
+        /// Friendly program names by file name.
+        pub(super) names: RefCell<HashMap<&'static str, &'static str>>,
     }
     impl Win for FakeWin {
         fn visible_rect(&self, h: Hwnd) -> Option<Rect> { self.windows.borrow().get(&h).map(|w| w.rect) }
@@ -2290,6 +2259,10 @@ mod scenarios {
         }
         fn foreground_window(&self) -> Hwnd { self.foreground.get() }
         fn dpi(&self, _: Hwnd) -> u32 { self.dpi.get() }
+        fn friendly_name(&self, h: Hwnd) -> String { self.names.borrow().get(self.windows.borrow()[&h].exe).map_or_else(String::new, |n| n.to_string()) }
+        fn is_listable(&self, h: Hwnd, _: u128) -> bool { self.windows.borrow().get(&h).is_some_and(|w| w.styled && !w.hidden) }
+        fn open(&self, target: &str) -> bool { self.opened.borrow_mut().push(target.to_string()); true }
+        fn elevated(&self) -> bool { self.elevated.get() }
     }
     impl FakeWin {
         /// The monitor containing the point, else the nearest one, like `MONITOR_DEFAULTTONEAREST`.
@@ -2308,7 +2281,7 @@ mod scenarios {
         let area = Rect::new(0, 0, 1920, 1080);
         let mut windows = HashMap::new();
         for h in [1, 2] { windows.insert(h, window(Rect::new(50, 50, 1000, 700))); }
-        let p = FakeWin { windows: RefCell::new(windows), area: Cell::new(area), desktop: Cell::new(1), desktop_queries: Cell::new(0), requests: RefCell::new(Vec::new()), cursor: Cell::new((0, 0)), foreground: Cell::new(0), dpi: Cell::new(96), screens: RefCell::new(Vec::new()), registered: RefCell::new(HashMap::new()), refused: RefCell::new(Vec::new()), autostart: Cell::new(None) };
+        let p = FakeWin { windows: RefCell::new(windows), area: Cell::new(area), desktop: Cell::new(1), desktop_queries: Cell::new(0), requests: RefCell::new(Vec::new()), cursor: Cell::new((0, 0)), foreground: Cell::new(0), dpi: Cell::new(96), screens: RefCell::new(Vec::new()), registered: RefCell::new(HashMap::new()), refused: RefCell::new(Vec::new()), autostart: Cell::new(None), opened: RefCell::new(Vec::new()), elevated: Cell::new(false), names: RefCell::new(HashMap::new()) };
         let (drag, surfaces, _) = super::tests::drag_fixture();
         let key = drag.key;
         (App { p, disabled: HashSet::new(), cfg: Config::default(), hover: None, hover_attempted: None, hover_foreground: None, hover_attempt_position: None, ghost_seen: HashSet::new(), reserved: HashSet::new(), shown: 1, desktop_error_logged: false, dispatch_desktop: Cell::new(None), dispatching: false, mins: HashMap::new(), placed: HashMap::new(), monitor_moves: HashMap::new(), floating: HashSet::new(), surfaces, last_tracked_focus: None, bordered: None, border_original: HashMap::new(), taskbar_created: 0, drag: None, overlay: Overlay::new(HWND::default()), focus_border: Overlay::new(HWND::default()), followed: 0, follow_pid: 0, follow_hooks: Vec::new(), main: HWND::default(), config_path: None, user_floating: HashSet::new(), original: HashMap::new(), last_app: None, menu_target: None, hotkey_status: [Status::Off; crate::hotkeys::COUNT], memory: Default::default(), idents: HashMap::new(), added_at: HashMap::new(), yielded: HashSet::new(), notice: None, filter: None, icon_on: HICON::default(), icon_off: HICON::default() }, key)

@@ -14,7 +14,8 @@ use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MonitorFr
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_APARTMENTTHREADED};
 use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
-use windows::Win32::UI::Shell::{IVirtualDesktopManager, VirtualDesktopManager};
+use windows::Win32::UI::Shell::{IVirtualDesktopManager, ShellExecuteW, VirtualDesktopManager};
+use windows::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 /// Identifies one tiling surface: a virtual desktop on one monitor.
@@ -46,6 +47,13 @@ pub trait Win {
     /// Registers a global shortcut; false when Windows or another program owns it.
     fn register_hotkey(&self, _id: i32, _binding: Binding) -> bool { false }
     fn unregister_hotkey(&self, _id: i32) {}
+    /// The program's own name for itself, such as "Google Chrome"; empty when it has none.
+    fn friendly_name(&self, _h: isize) -> String { String::new() }
+    /// Whether a window belongs in the list of open programs: also minimized or on another desktop.
+    fn is_listable(&self, h: isize, current: u128) -> bool { self.is_manageable(h, current) }
+    /// Opens a web page or folder with whatever Windows uses for it.
+    fn open(&self, _target: &str) -> bool { false }
+    fn elevated(&self) -> bool { false }
     fn move_size_active(&self, _h: isize) -> Option<bool> { None }
     fn is_maximized(&self, h: isize) -> bool;
     fn is_minimized(&self, h: isize) -> bool;
@@ -92,7 +100,7 @@ pub fn self_elevated() -> bool {
     })
 }
 
-fn process_name(pid: u32) -> String {
+fn process_path(pid: u32) -> String {
     unsafe {
         let Ok(proc) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return String::new() };
         let mut buf = [0u16; 512];
@@ -100,8 +108,35 @@ fn process_name(pid: u32) -> String {
         let ok = QueryFullProcessImageNameW(proc, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len).is_ok();
         let _ = CloseHandle(proc);
         if !ok { return String::new(); }
-        let full = String::from_utf16_lossy(&buf[..len as usize]);
-        full.rsplit('\\').next().unwrap_or("").to_string()
+        String::from_utf16_lossy(&buf[..len as usize])
+    }
+}
+
+fn file_name(path: &str) -> &str { path.rsplit('\\').next().unwrap_or("") }
+
+/// The description in a program file's version information, which Task Manager shows too.
+fn file_description(path: &str) -> Option<String> {
+    let path: Vec<u16> = path.encode_utf16().chain([0]).collect();
+    let path = windows::core::PCWSTR(path.as_ptr());
+    unsafe {
+        let size = GetFileVersionInfoSizeW(path, None);
+        if size == 0 { return None; }
+        let mut data = vec![0u8; size as usize];
+        GetFileVersionInfoW(path, None, size, data.as_mut_ptr().cast()).ok()?;
+        let query = |key: &str| {
+            let key: Vec<u16> = key.encode_utf16().chain([0]).collect();
+            let mut value = std::ptr::null_mut::<c_void>();
+            let mut len = 0u32;
+            (VerQueryValueW(data.as_ptr().cast(), windows::core::PCWSTR(key.as_ptr()), &mut value, &mut len).as_bool() && !value.is_null() && len > 0)
+                .then_some((value, len))
+        };
+        let (translation, len) = query("\\VarFileInfo\\Translation")?;
+        if len < 4 { return None; }
+        let [language, page] = translation.cast::<[u16; 2]>().read_unaligned();
+        let (text, len) = query(&format!("\\StringFileInfo\\{language:04x}{page:04x}\\FileDescription"))?;
+        let text = std::slice::from_raw_parts(text.cast::<u16>(), len as usize);
+        let text = String::from_utf16_lossy(text).trim_end_matches('\0').trim().to_string();
+        (!text.is_empty()).then_some(text)
     }
 }
 
@@ -143,13 +178,16 @@ impl Platform {
         String::from_utf16_lossy(&buf[..n.min(512)])
     }
 
-    /// File name of the program that owns the window. Store apps share the frame host process, so
-    /// the process of their content window is used for them.
-    pub fn exe_name(&self, h: isize) -> String {
+    /// File name of the program that owns the window.
+    pub fn exe_name(&self, h: isize) -> String { file_name(&self.exe_path(h)).to_string() }
+
+    /// Path of the program that owns the window. Store apps share the frame host process, so the
+    /// process of their content window is used for them.
+    fn exe_path(&self, h: isize) -> String {
         let mut pid = 0u32;
         unsafe { GetWindowThreadProcessId(hwnd_of(h), Some(&mut pid)); }
-        let name = process_name(pid);
-        if !name.eq_ignore_ascii_case("ApplicationFrameHost.exe") { return name; }
+        let path = process_path(pid);
+        if !file_name(&path).eq_ignore_ascii_case("ApplicationFrameHost.exe") { return path; }
         unsafe extern "system" fn child(h: HWND, lp: LPARAM) -> BOOL {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let found = unsafe { &mut *(lp.0 as *mut (u32, u32)) };
@@ -161,11 +199,13 @@ impl Platform {
         }
         let mut found = (pid, 0u32);
         unsafe { let _ = EnumChildWindows(Some(hwnd_of(h)), Some(child), LPARAM(&mut found as *mut (u32, u32) as isize)); }
-        match process_name(found.1) {
-            content if content.is_empty() => name,
+        match process_path(found.1) {
+            content if content.is_empty() => path,
             content => content,
         }
     }
+
+    pub fn friendly_name(&self, h: isize) -> String { file_description(&self.exe_path(h)).unwrap_or_default() }
 
     fn cloaked(&self, h: isize) -> u32 {
         let mut v = 0u32;
@@ -218,6 +258,11 @@ impl Platform {
     }
 
     pub fn is_manageable(&self, h: isize, current_desktop: u128) -> bool {
+        self.app_window(h, current_desktop, false)
+    }
+
+    /// A program's main window; `minimized_too` also takes one that is minimized right now.
+    fn app_window(&self, h: isize, current_desktop: u128, minimized_too: bool) -> bool {
         unsafe {
             let hw = hwnd_of(h);
             if !IsWindow(Some(hw)).as_bool() || !IsWindowVisible(hw).as_bool() && self.cloaked(h) != 2 {
@@ -226,7 +271,8 @@ impl Platform {
             if self.is_elevated_window(h) {
                 return false;
             }
-            if IsIconic(hw).as_bool() {
+            let minimized = IsIconic(hw).as_bool();
+            if minimized && !minimized_too {
                 return false;
             }
             // 2 = cloaked by the shell (window lives on another virtual desktop) -> still ours.
@@ -263,11 +309,12 @@ impl Platform {
                 return false;
             }
             let class = self.class_name(h);
-            if matches!(class.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "TileworkOverlay" | "TileworkMain" | "TileworkSettings") {
+            if matches!(class.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "TileworkOverlay" | "TileworkMain" | "TileworkSettings" | "TileworkWelcome") {
                 return false;
             }
             let mut r = RECT::default();
-            !(GetWindowRect(hw, &mut r).is_err() || r.right - r.left < 80 || r.bottom - r.top < 40)
+            // A minimized window reports the size of its caption only.
+            minimized || !(GetWindowRect(hw, &mut r).is_err() || r.right - r.left < 80 || r.bottom - r.top < 40)
         }
     }
 
@@ -435,6 +482,14 @@ impl Platform {
 }
 
 impl Win for Platform {
+    fn friendly_name(&self, h: isize) -> String { self.friendly_name(h) }
+    fn is_listable(&self, h: isize, current: u128) -> bool { self.app_window(h, current, true) }
+    fn elevated(&self) -> bool { self_elevated() }
+    fn open(&self, target: &str) -> bool {
+        let target: Vec<u16> = target.encode_utf16().chain([0]).collect();
+        let result = unsafe { ShellExecuteW(None, windows::core::w!("open"), windows::core::PCWSTR(target.as_ptr()), None, None, SW_SHOWNORMAL) };
+        result.0 as isize > 32
+    }
     fn visible_rect(&self, h: isize) -> Option<Rect> { Platform::visible_rect(self, h) }
     fn is_visible(&self, h: isize, current: u128) -> bool { Platform::is_visible(self, h, current) }
     fn is_ghost(&self, h: isize, current: u128) -> bool {
@@ -869,6 +924,13 @@ mod snap_tests {
         assert_eq!(identify_desktop(0, &[(1, 42), (2, 42), (3, 99), (4, 99)], || 7), 7);
         windows.clear(); // The empty desktop is resolved through shell evidence.
         assert_eq!(identify_desktop(0, &windows, || 7), 7);
+    }
+
+    #[test]
+    fn program_descriptions_are_read_from_the_file() {
+        let windows = std::env::var("SystemRoot").expect("SystemRoot");
+        assert!(super::file_description(&format!("{windows}\\explorer.exe")).is_some());
+        assert_eq!(super::file_description(&format!("{windows}\\no-such-program.exe")), None);
     }
 
     #[test]
