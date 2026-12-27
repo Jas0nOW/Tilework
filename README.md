@@ -4,6 +4,8 @@
 
 Tilework automatically arranges Windows apps into tiles. Drag by the title bar to swap two windows, split one tile, or make a zone along a screen edge. The preview shows the resulting layout before you release.
 
+![Browser simulation of Tilework (not the real app): five windows arrange themselves, then one is dragged and the drop preview appears](docs/demo/tilework.gif)
+
 > **0.4.2 beta.** See the [release verification matrix](docs/RELEASE.md) for tested behavior and open Windows checks.
 
 ## Try the interactive V3 demo
