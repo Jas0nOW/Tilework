@@ -13,7 +13,7 @@ import sys
 REPO = "Jas0nOW/Tilework"
 IDENTIFIER = "Jas0nOW.Tilework"
 INSTALLER = "Tilework-Setup-x64.exe"
-SCHEMA = "1.10.0"
+SCHEMA = "1.28.0"
 PRODUCT_CODE = "{AC539AC6-9BC0-4D2B-9B89-3D739FF1342C}_is1"  # packaging/Tilework.iss AppId
 
 

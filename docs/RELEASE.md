@@ -1,5 +1,21 @@
 # Tilework release verification
 
+## 0.5.0 (2026-12-27)
+
+Release decision: **BETA**, published as the latest release on GitHub.
+
+| Area | Result | Evidence |
+|---|---|---|
+| Rust tests, Clippy and release build | PASS | 187 locked tests passed, 21 ignored; Clippy passed with warnings denied. |
+| Real windows on a hidden desktop (`e2e`, opt-in) | PASS | 17 tests passed locally. Seams replace foreground, cursor, virtual desktop id, hotkey registration, Snap, autostart and theme. |
+| Installer lifecycle in a fresh Windows VM | PASS | Workflow run 52083208781 for tag v0.5.0 with installer_qa enabled. |
+| Draft attachments | PASS | Setup and Portable SHA-256 values matched SHA256SUMS.txt. BUILDINFO.txt named the tagged commit bc3b421. |
+| Silent upgrade from 0.4.2 on Windows 11 | PASS | Released setup on the maintainer's PC before publication: installed, relaunched, tiled the open windows. |
+| Window places kept across a restart | PASS | Same PC: no window was moved after exit and start. The first start after 0.4.2 reordered once, as expected. |
+| Shortcut key presses, tray menu, Store apps, virtual desktops | NOT TESTED | Not exercised on a real desktop before publication. |
+| Several monitors and mixed scaling | NOT TESTED | Simulated only. |
+| winget | SUBMITTED | microsoft/winget-pkgs pull request 518653; manifest passed `winget validate`, `winget install --manifest` not run. |
+
 ## 0.4.2 (2026-12-27)
 
 Release decision: **BETA**, published as the latest release on GitHub.
