@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.1 (beta)
+
+- Fix silent installation from an administrator process, for example by package managers such as winget. Setup still refuses to be run by hand as administrator, and never starts Tilework with administrator rights.
+
 ## 0.5.0 (beta)
 
 - One settings window (tray menu **Settings...**) replaces "Open settings file": general settings, programs that are not tiled, keyboard shortcuts and an About page, applied without a restart, in light or dark mode like Windows.

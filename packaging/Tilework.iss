@@ -51,10 +51,10 @@ Name: "{autodesktop}\Tilework"; Filename: "{app}\tilework.exe"; Tasks: desktopic
 Name: "{autoprograms}\Uninstall Tilework"; Filename: "{uninstallexe}"
 
 [Run]
-Filename: "{app}\tilework.exe"; Description: "Launch Tilework"; Flags: postinstall nowait skipifsilent
+Filename: "{app}\tilework.exe"; Description: "Launch Tilework"; Flags: postinstall nowait skipifsilent; Check: not IsAdmin
 ; One-click updates start Setup with /RelaunchTilework=1 (see src/update.rs): the old instance has
 ; exited, so bring the new version back up after the files are replaced.
-Filename: "{app}\tilework.exe"; Flags: nowait; Check: RelaunchRequested
+Filename: "{app}\tilework.exe"; Flags: nowait; Check: RelaunchRequested and not IsAdmin
 
 [Registry]
 Root: HKCU; Subkey: "Software\Tilework"; ValueType: string; ValueName: "InstallPath"; ValueData: "{app}"; Flags: uninsdeletevalue uninsdeletekeyifempty
@@ -100,7 +100,10 @@ var
   LegacyFiles, LegacyTask: Boolean;
 begin
   Result := False;
-  if IsAdmin then begin
+  { Package managers such as winget may run Setup silently from an elevated process. That installs
+    into the same user profile and never starts Tilework elevated (see [Run]). A person starting
+    Setup by hand as administrator is still stopped. }
+  if IsAdmin and not WizardSilent then begin
     SuppressibleMsgBox('Run Tilework Setup with standard user permissions.', mbError, MB_OK, IDOK);
     Exit;
   end;
@@ -125,7 +128,7 @@ end;
 
 function InitializeUninstall(): Boolean;
 begin
-  Result := not IsAdmin;
+  Result := not IsAdmin or UninstallSilent;
   if not Result then
     MsgBox('Uninstall Tilework from Windows Settings with standard user permissions.', mbError, MB_OK);
 end;

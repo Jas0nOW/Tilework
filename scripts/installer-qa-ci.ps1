@@ -81,6 +81,19 @@ function Assert-FixtureTask {
     }
 }
 
+# winget's validation runs silent setups elevated. This runner is elevated too.
+$installed = Join-Path $env:LOCALAPPDATA 'Programs\Tilework'
+$elevatedLog = Join-Path $logs 'elevated.log'
+$silent = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/RelaunchTilework=1', ('/LOG="' + $elevatedLog + '"'))
+$run = Start-Process -FilePath $candidate -ArgumentList $silent -Wait -PassThru
+if ($run.ExitCode -ne 0) { Get-Content -LiteralPath $elevatedLog; throw "Elevated silent setup failed ($($run.ExitCode))." }
+if (-not (Test-Path -LiteralPath (Join-Path $installed 'tilework.exe'))) { throw 'Elevated silent setup installed nothing.' }
+if (Get-Process tilework -ErrorAction SilentlyContinue) { throw 'Elevated setup started Tilework.' }
+$run = Start-Process -FilePath (Join-Path $installed 'unins000.exe') -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -Wait -PassThru
+if ($run.ExitCode -ne 0) { throw "Elevated silent uninstall failed ($($run.ExitCode))." }
+if (Test-Path -LiteralPath (Join-Path $installed 'tilework.exe')) { throw 'Elevated silent uninstall left the program behind.' }
+Write-Output 'PASS elevated silent install and uninstall; Tilework was not started.'
+
 function Invoke-StandardSmoke([switch]$ProbeTask) {
     $label = if ($ProbeTask) { 'migration-task' } else { 'lifecycle' }
     $transcript = Join-Path $logs "$label.log"

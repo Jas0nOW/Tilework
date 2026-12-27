@@ -6,7 +6,7 @@ Tilework automatically arranges Windows apps into tiles. Drag by the title bar t
 
 ![Browser simulation of Tilework (not the real app): five windows arrange themselves, then one is dragged and the drop preview appears](docs/demo/tilework.gif)
 
-> **0.5.0 beta.** See the [release verification matrix](docs/RELEASE.md) for tested behavior and open Windows checks.
+> **0.5.1 beta.** See the [release verification matrix](docs/RELEASE.md) for tested behavior and open Windows checks.
 
 ## Try the interactive V3 demo
 
