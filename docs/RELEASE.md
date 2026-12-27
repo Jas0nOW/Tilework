@@ -1,5 +1,17 @@
 # Tilework release verification
 
+## 0.5.2 (2026-12-27)
+
+Release decision: **BETA**, published as the latest release on GitHub. Fixes the start on a Windows without the Visual C++ runtime (all releases up to 0.5.1).
+
+| Area | Result | Evidence |
+|---|---|---|
+| Rust tests, Clippy, release build and runtime import check | PASS | Workflow run 52103681416 for tag v0.5.2. |
+| Installer lifecycle in a fresh Windows VM, standard user and elevated silent | PASS | Same run with installer_qa enabled. |
+| Draft attachments | PASS | SHA-256 values matched SHA256SUMS.txt. BUILDINFO.txt named the tagged commit c8723eb. The exe imports no vcruntime or msvcp DLL. |
+| Start on a clean Windows without the runtime | NOT TESTED | Left to winget validation. |
+| winget | SUBMITTED | microsoft/winget-pkgs pull request 518653, switched to 0.5.2. |
+
 ## 0.5.1 (2026-12-27)
 
 Release decision: **BETA**, published as the latest release on GitHub. Installer-only fix for silent runs from an elevated process.
