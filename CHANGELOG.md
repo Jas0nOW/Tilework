@@ -1,23 +1,15 @@
 # Changelog
 
-## Unreleased
+## 0.5.0 (beta)
 
-- Fix **Not tiled**: after the list of open programs changed, **Don't tile it** could act on a different program than the one chosen.
-- Fix the welcome window ignoring the keyboard after switching away and back.
-- Fix **Start with Windows** in the settings window not following a change made in the welcome window.
-- A welcome window on the first start (dragging, shortcuts, start with Windows); after an update a short "What's new" appears once. Both are in the tray menu under **Help and shortcuts...**.
-- The settings and welcome windows follow the light or dark mode of Windows.
-- The tray icon is grey and struck through while tiling is off on the current desktop.
-- **Not tiled** offers the programs that are open right now; typing a file name still works.
-- New **About** page: version, update check, links to the project, releases and problem reports, and the log folder.
-- Shorter tray menu. Focus on hover, window border, start with Windows, the automatic update check and the list of excluded programs are now changed in the settings window.
-- Fix releasing a window (float or "don't tile") doing nothing visible after a restart, a window that had no room never returning, excluding one Store app excluding all of them, hand edits of the excluded programs being overwritten, names with a dot such as `Microsoft.Photos` never matching, the tray menu acting on a window of another virtual desktop, and an older order coming back after a taskbar or resolution change.
-- One settings window (tray menu **Settings...**) replaces "Open settings file": general settings, programs that are not tiled and keyboard shortcuts, applied without a restart.
-- Keep programs out of the tiles (**Don't tile <program>** in the tray menu) and float single windows with a shortcut.
+- One settings window (tray menu **Settings...**) replaces "Open settings file": general settings, programs that are not tiled, keyboard shortcuts and an About page, applied without a restart, in light or dark mode like Windows.
+- Keep programs out of the tiles (**Don't tile <program>**, or pick them from the open programs) and float single windows with a shortcut.
 - **Make all tiles equal** in the tray menu and as a shortcut.
 - Move the focus and swap windows with the keyboard, also across monitors. Every shortcut can be changed; combinations that do not work are shown.
-- Fix windows changing places when a new window opens or after a restart or update. Older windows keep their positions; the layout is remembered.
-- Better handling of several monitors: tile floor and frame width follow the monitor's scale, and windows return to their places after a monitor is plugged in again.
+- A welcome window on the first start; after an update a short "What's new" appears once. Both are in the tray menu under **Help and shortcuts...**.
+- The tray icon is grey and struck through while tiling is off on the current desktop. The tray menu is shorter; the other options moved into the settings window.
+- Fix windows changing places when a new window opens or after a restart or update. Older windows keep their positions and the layout is remembered. The first update to 0.5.0 can still reorder windows once, because older versions saved no layout.
+- Better handling of several monitors: tile size limit and frame width follow each monitor's scale, and windows return to their places after a monitor is plugged in again.
 
 ## 0.4.2 (beta)
 
