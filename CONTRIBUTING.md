@@ -17,6 +17,14 @@ cargo clippy --locked --all-targets -- -D warnings
 ```
 
 CI runs the same on Windows for every pull request.
+
+There are also end-to-end tests (`src/app/e2e_tests.rs`): the real program tiles real windows of other processes on a hidden desktop, so nothing appears on yours and a running Tilework is not touched. They take about a minute, are not part of the normal test run or CI, and need a signed-in Windows session:
+
+```
+cargo test --locked e2e -- --ignored --test-threads=1
+```
+
+A hidden desktop has no foreground window, cursor or virtual desktops, so `src/seam.rs` (test builds only) stands in for those, for global shortcuts, Windows Snap and autostart. Check anything that depends on them by hand.
 The [release runbook](docs/RELEASE.md) covers the native smoke test and installer verification.
 
 ## Testing safely

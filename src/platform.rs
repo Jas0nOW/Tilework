@@ -14,7 +14,9 @@ use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MonitorFr
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_APARTMENTTHREADED};
 use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
-use windows::Win32::UI::Shell::{IVirtualDesktopManager, ShellExecuteW, VirtualDesktopManager};
+#[cfg(not(test))]
+use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::Shell::{IVirtualDesktopManager, VirtualDesktopManager};
 use windows::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -334,6 +336,8 @@ impl Platform {
     }
 
     fn raw_desktop_id(&self, h: isize) -> u128 {
+        #[cfg(test)]
+        if let Some(desktop) = crate::seam::with(|s| s.desktop) { return desktop; }
         let Some(vdm) = &self.vdm else { return 0 };
         match unsafe { vdm.GetWindowDesktopId(hwnd_of(h)) } {
             Ok(g) => g.to_u128(),
@@ -366,6 +370,8 @@ impl Platform {
     }
 
     pub fn current_desktop(&self) -> u128 {
+        #[cfg(test)]
+        if let Some(desktop) = crate::seam::with(|s| s.desktop) { return desktop; }
         if let Some((time, id)) = self.desktop_cache.get() && time.elapsed() < Duration::from_millis(250) {
             return id;
         }
@@ -485,6 +491,9 @@ impl Win for Platform {
     fn friendly_name(&self, h: isize) -> String { self.friendly_name(h) }
     fn is_listable(&self, h: isize, current: u128) -> bool { self.app_window(h, current, true) }
     fn elevated(&self) -> bool { self_elevated() }
+    #[cfg(test)]
+    fn open(&self, target: &str) -> bool { crate::seam::with(|s| s.opened.push(target.to_string())).is_some() }
+    #[cfg(not(test))]
     fn open(&self, target: &str) -> bool {
         let target: Vec<u16> = target.encode_utf16().chain([0]).collect();
         let result = unsafe { ShellExecuteW(None, windows::core::w!("open"), windows::core::PCWSTR(target.as_ptr()), None, None, SW_SHOWNORMAL) };
@@ -498,6 +507,8 @@ impl Win for Platform {
         desktop == 0 || desktop == current
     }
     fn cursor_position(&self) -> Option<(i32, i32)> {
+        #[cfg(test)]
+        if let Some(cursor) = crate::seam::with(|s| s.cursor) { return cursor; }
         let mut pt = windows::Win32::Foundation::POINT::default();
         unsafe { GetCursorPos(&mut pt).ok()?; }
         Some((pt.x, pt.y))
@@ -514,6 +525,8 @@ impl Win for Platform {
         }
     }
     fn foreground_window(&self) -> isize {
+        #[cfg(test)]
+        if let Some(h) = crate::seam::with(|s| s.foreground) { return h; }
         id_of(unsafe { GetForegroundWindow() })
     }
     fn resize_intent(&self, h: isize) -> Option<bool> {
@@ -554,6 +567,15 @@ impl Win for Platform {
             format!("{pid}:{:x}{:08x}", created.dwHighDateTime, created.dwLowDateTime)
         }
     }
+    #[cfg(test)]
+    fn focus(&self, h: isize) -> bool {
+        use windows::Win32::UI::Accessibility::NotifyWinEvent;
+        // The event Windows raises for a focus change, so the app's own hook reacts as usual.
+        let focused = crate::seam::with(|s| s.foreground = h).is_some();
+        if focused { unsafe { NotifyWinEvent(EVENT_SYSTEM_FOREGROUND, hwnd_of(h), 0, 0); } }
+        focused
+    }
+    #[cfg(not(test))]
     fn focus(&self, h: isize) -> bool {
         use windows::Win32::UI::Input::KeyboardAndMouse::{SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEINPUT, MOUSEEVENTF_MOVE};
         // A zero-distance mouse move lets the foreground request pass without joining input queues.
@@ -563,14 +585,30 @@ impl Win for Platform {
             SetForegroundWindow(hwnd_of(h)).as_bool()
         }
     }
+    #[cfg(test)]
+    fn autostart(&self) -> Option<bool> { crate::seam::with(|s| s.autostart).flatten() }
+    #[cfg(test)]
+    fn set_autostart(&self, on: bool) -> Result<(), String> {
+        crate::seam::with(|s| s.autostart = s.autostart.map(|_| on)).ok_or_else(|| "tests never change autostart".into())
+    }
+    #[cfg(test)]
+    fn register_hotkey(&self, id: i32, binding: Binding) -> bool {
+        crate::seam::with(|s| s.hotkeys.insert(id, binding)).is_some()
+    }
+    #[cfg(test)]
+    fn unregister_hotkey(&self, id: i32) { crate::seam::with(|s| s.hotkeys.remove(&id)); }
+    #[cfg(not(test))]
     fn autostart(&self) -> Option<bool> {
         crate::setup::is_running_installed().then(crate::setup::is_autostart_enabled)
     }
+    #[cfg(not(test))]
     fn set_autostart(&self, on: bool) -> Result<(), String> { crate::setup::set_autostart(on) }
+    #[cfg(not(test))]
     fn register_hotkey(&self, id: i32, binding: Binding) -> bool {
         use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, HOT_KEY_MODIFIERS, MOD_NOREPEAT};
         unsafe { RegisterHotKey(Some(self.hotkey_window), id, HOT_KEY_MODIFIERS(binding.mods) | MOD_NOREPEAT, binding.vk).is_ok() }
     }
+    #[cfg(not(test))]
     fn unregister_hotkey(&self, id: i32) {
         use windows::Win32::UI::Input::KeyboardAndMouse::UnregisterHotKey;
         unsafe { let _ = UnregisterHotKey(Some(self.hotkey_window), id); }
@@ -663,12 +701,18 @@ fn identify_desktop(foreground: isize, evidence: &[(isize, u128)], empty: impl F
     empty()
 }
 
+#[cfg_attr(test, allow(dead_code))]
 const SPI_GETWINARRANGING: u32 = 0x0082;
+#[cfg_attr(test, allow(dead_code))]
 const SPI_SETWINARRANGING: u32 = 0x0083;
 
 // 0 = not prepared, 1 = originally off, 2 = originally on.
 static SNAP_ORIGINAL: AtomicU8 = AtomicU8::new(0);
 
+#[cfg(test)]
+fn read_snap() -> Option<bool> { Some(crate::seam::SNAP.load(Ordering::SeqCst)) }
+
+#[cfg(not(test))]
 fn read_snap() -> Option<bool> {
     let mut v: i32 = 0;
     unsafe {
@@ -678,8 +722,16 @@ fn read_snap() -> Option<bool> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(test, allow(dead_code))]
 enum SnapWrite { Applied, SetFailed, ReadFailed, Mismatch }
 
+#[cfg(test)]
+fn write_snap(on: bool) -> SnapWrite {
+    crate::seam::SNAP.store(on, Ordering::SeqCst);
+    SnapWrite::Applied
+}
+
+#[cfg(not(test))]
 fn write_snap(on: bool) -> SnapWrite {
     if unsafe { SystemParametersInfoW(SYSTEM_PARAMETERS_INFO_ACTION(SPI_SETWINARRANGING), on as u32, Some(on as usize as *mut c_void), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)).is_err() } {
         return SnapWrite::SetFailed;

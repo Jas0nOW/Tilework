@@ -36,7 +36,11 @@ impl Default for Config {
 impl Config {
     /// Returns the config path when Windows supplied a usable local app-data directory.
     pub fn path() -> Option<PathBuf> {
-        config_path(std::env::var_os("LOCALAPPDATA"))
+        // Test builds never see the user's own settings folder.
+        #[cfg(test)]
+        { crate::seam::with(|s| s.config.clone()) }
+        #[cfg(not(test))]
+        { config_path(std::env::var_os("LOCALAPPDATA")) }
     }
 
     pub fn parse(text: &str) -> Self {

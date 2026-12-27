@@ -137,6 +137,9 @@ out.
   windows are released at once, keep a sensible size and position, and are tiled again as soon as
   the program is removed from the list. Single windows can be floated with a shortcut.
 
+  Known limit: **Open now** in the settings window can miss a minimized Store app. While minimized,
+  its window can no longer be traced to the app's own process, only to that host; typing the file
+  name, or restoring the app first, works.
 - **Maximized and full-screen windows** already tiled keep their reserved tile and are left alone until restored, including across minimize/restore. Neighbours keep their positions. A newly adopted maximized window is restored into its tile; genuinely full-screen untracked windows are not adopted. Full-screen detection requires monitor coverage and a style without the normal caption. A normal maximized window on a monitor without a visible taskbar is adopted and restored. A tile matching the whole monitor is still a tile.
 - Dialogs, tool windows, pop-ups, menus, tooltips, the taskbar and the desktop.
 - Windows of elevated (administrator) programs, unless Tilework itself runs as administrator (section 11). A standard instance cannot move them, so it skips them.
@@ -237,6 +240,11 @@ Settings are changed in the settings window (tray menu **Settings...**, pages Ge
 Shortcuts and About) and apply at once. The tray menu holds only actions: tiling on/off, the actions
 for the current window and layout, an available update, Settings, Help and shortcuts, About, restart
 as administrator and Exit.
+
+Returning to the settings or welcome window puts the keyboard focus back where it was (else on the
+tabs or **Got it**) and shows the current **Start with Windows** state; typed numbers are kept. The
+two program lists select nothing on their own: a chosen program stays chosen when a list changes,
+and without a choice the button next to it is off.
 
 **Introduction.** `intro_seen` in `config.ini` records which introduction was shown. A newly created
 file carries `intro_seen=0` (welcome); a file without the line comes from an older version and gets

@@ -19,3 +19,4 @@
 
 - Every test of this project runs in the background and invisible where possible: no windows, sounds or focus changes on the owner's desktop. Use the simulated platform (`Win` trait), a hidden desktop or a CI runner; name what can only be checked visibly instead of running it.
 - A test must not touch the owner's running Tilework, `%LOCALAPPDATA%\Tilework` or the session-wide Snap setting.
+- Window behaviour and both windows can be tested for real on a hidden desktop (`src/app/e2e_tests.rs`, run command in CONTRIBUTING.md). New calls that reach the whole session (input, hotkeys, `SystemParametersInfo`, registry, network, shell) need a replacement in `src/seam.rs` first.

@@ -9,6 +9,8 @@ mod welcome;
 pub(crate) use welcome::SEEN_KEY as INTRO_SEEN_KEY;
 #[cfg(test)]
 mod feature_tests;
+#[cfg(test)]
+mod e2e_tests;
 
 use crate::config::Config;
 use crate::hotkeys::{Action, Status};
@@ -277,7 +279,7 @@ fn clean_text(text: &str, limit: usize) -> String {
 }
 
 #[cfg(test)]
-pub fn log(_msg: &str) {}
+pub fn log(msg: &str) { crate::seam::with(|s| s.log.push(msg.to_string())); }
 
 #[cfg(not(test))]
 pub fn log(msg: &str) {
@@ -325,7 +327,7 @@ fn set_timer(main: HWND, id: usize, ms: u32) {
 }
 
 fn notify(action: windows::Win32::UI::Shell::NOTIFY_ICON_MESSAGE, data: &NOTIFYICONDATAW) {
-    if data.hWnd.is_invalid() { return; }
+    if cfg!(test) || data.hWnd.is_invalid() { return; }
     unsafe { if !Shell_NotifyIconW(action, data).as_bool() { log("tray icon operation failed"); } }
 }
 
@@ -335,6 +337,7 @@ fn wide(s: &str) -> Vec<u16> {
 
 /// Modal message from a worker thread or before the window exists.
 pub fn message_box(title: &str, text: &str) {
+    if cfg!(test) { return log(&format!("message box: {title}: {text}")); }
     let (title, text) = (wide(title), wide(text));
     unsafe { MessageBoxW(None, PCWSTR(text.as_ptr()), PCWSTR(title.as_ptr()), MB_OK | MB_ICONWARNING | MB_SETFOREGROUND); }
 }
@@ -978,12 +981,9 @@ impl<P: Win> App<P> {
                 self.hover = None;
                 return;
             }
-            let mut pt = POINT::default();
-            if GetCursorPos(&mut pt).is_err() {
-                return;
-            }
-            let under = id_of(GetAncestor(WindowFromPoint(pt), GA_ROOT));
-            let fg = id_of(GetForegroundWindow());
+            let Some((x, y)) = self.p.cursor_position() else { return };
+            let under = id_of(GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT));
+            let fg = self.p.foreground_window();
             self.observe_foreground(fg);
             if self.hover_attempted != Some(under) { self.hover_attempted = None; }
             if self.p.is_fullscreen(fg) || self.p.is_maximized(fg) || foreground_has_menu(hwnd_of(fg)) {
@@ -1114,6 +1114,7 @@ impl<P: Win> App<P> {
     /// retried from the poll; NIM_MODIFY detects an add that timed out but took effect anyway.
     fn add_tray(&self, retry: bool) {
         if self.main.is_invalid() { return; }
+        if cfg!(test) { return TRAY_ADDED.with(|t| t.set(true)); }
         let data = self.tray_data();
         let added = unsafe { Shell_NotifyIconW(NIM_ADD, &data).as_bool() || Shell_NotifyIconW(NIM_MODIFY, &data).as_bool() };
         TRAY_ADDED.with(|t| t.set(added));
@@ -1213,6 +1214,7 @@ fn foreground_has_menu(foreground: HWND) -> bool {
 enum UpdateCheck { Manual, Scheduled }
 
 fn open_release_page(url: &str) {
+    if cfg!(test) { return log(&format!("open {url}")); }
     let url = wide(url);
     unsafe {
         let result = ShellExecuteW(None, w!("open"), PCWSTR(url.as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
@@ -1267,6 +1269,7 @@ fn install_available_update(main: HWND) {
 }
 
 fn check_update_async(main: HWND, mode: UpdateCheck) {
+    if cfg!(test) { return log("update check"); }
     use crate::setup::UpdateStatus;
     use crate::update::{self, UpdateState};
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -1374,6 +1377,7 @@ fn show_menu() {
 fn restart_as_administrator(filter: Option<&str>) -> bool {
     use windows::Win32::Foundation::ERROR_CANCELLED;
     use windows::Win32::UI::Shell::{ShellExecuteExW, SHELLEXECUTEINFOW};
+    if cfg!(test) { return false; }
     let exe = match std::env::current_exe() {
         Ok(p) => p,
         Err(e) => { log(&format!("restart as administrator: cannot resolve own path: {e}")); return false; }
@@ -1686,6 +1690,8 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
 }
 
 fn main_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    #[cfg(test)]
+    if msg == e2e_tests::WM_RUN { e2e_tests::run_posted(lp); return LRESULT(0); }
     if msg == WM_QUERYENDSESSION { return LRESULT(1); }
     if msg == WM_ENDSESSION && wp.0 != 0 { restore_owned_snap(); unsafe { PostQuitMessage(0); } return LRESULT(0); }
     if msg == WM_CLOSE || msg == WM_UPDATE_INSTALL { unsafe { PostQuitMessage(0); } return LRESULT(0); }

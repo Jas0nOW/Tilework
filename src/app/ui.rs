@@ -45,6 +45,8 @@ pub(super) fn dark_theme(apps_use_light: Option<u32>, high_contrast: bool) -> bo
 }
 
 pub(super) fn system_dark() -> bool {
+    #[cfg(test)]
+    if let Some(dark) = crate::seam::with(|s| s.dark) { return dark; }
     let mut value = 0u32;
     let mut size = 4u32;
     let read = unsafe {
@@ -61,6 +63,16 @@ pub(super) fn is_dark(window: HWND) -> bool { unsafe { GetWindowLongPtrW(window,
 
 pub(super) fn control(window: HWND, id: usize) -> HWND {
     unsafe { GetDlgItem(Some(window), id as i32).unwrap_or_default() }
+}
+
+/// Gives the keyboard focus back to the control that had it when the window was left; without a
+/// usable one, `fallback` takes it, so the keys always reach the window.
+pub(super) fn restore_focus(window: HWND, last: HWND, fallback: usize) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{IsWindowEnabled, SetFocus};
+    unsafe {
+        let usable = !last.is_invalid() && IsChild(window, last).as_bool() && IsWindowEnabled(last).as_bool() && IsWindowVisible(last).as_bool();
+        let _ = SetFocus(Some(if usable { last } else { control(window, fallback) }));
+    }
 }
 
 pub(super) fn set_text(window: HWND, id: usize, text: &str) {

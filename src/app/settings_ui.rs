@@ -12,6 +12,7 @@ use crate::hotkeys::{Action, Bindings, Capture, Outcome, Status, ACTIONS, COUNT}
 use crate::platform::Win;
 use crate::tree::Rect;
 use std::cell::{Cell, RefCell};
+use std::thread::LocalKey;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -20,48 +21,48 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus, GetKey
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const WM_CAPTURE: u32 = WM_APP + 20;
-const ID_ROW: usize = 1000; // + row * 3 + (0 keys, 1 clear, 2 default)
-const ID_LABEL: usize = 2000;
-const ID_STATUS: usize = 3000;
-const ID_RESET_KEYS: usize = 4000;
-const ID_INTRO: usize = 4001;
-const ID_TABS: usize = 4002;
-const ID_OK: usize = 1; // Enter
-const ID_CANCEL: usize = 2; // Esc and the Close button
+pub(super) const ID_ROW: usize = 1000; // + row * 3 + (0 keys, 1 clear, 2 default)
+pub(super) const ID_LABEL: usize = 2000;
+pub(super) const ID_STATUS: usize = 3000;
+pub(super) const ID_RESET_KEYS: usize = 4000;
+pub(super) const ID_INTRO: usize = 4001;
+pub(super) const ID_TABS: usize = 4002;
+pub(super) const ID_OK: usize = 1; // Enter
+pub(super) const ID_CANCEL: usize = 2; // Esc and the Close button
 
-const ID_FOLLOW: usize = 5000;
-const ID_CHECK_UPDATES: usize = 5001;
-const ID_VERBOSE: usize = 5002;
-const ID_AUTOSTART: usize = 5003;
-const ID_AUTOSTART_NOTE: usize = 5004;
-const ID_RESET_ALL: usize = 5005;
-const ID_RESET_NOTE: usize = 5006;
-const ID_NUMBER: usize = 5100; // + field
-const ID_NUMBER_LABEL: usize = 5200;
-const ID_NUMBER_HINT: usize = 5300;
-const ID_EXCEPTIONS_INTRO: usize = 6000;
-const ID_EXCEPTIONS: usize = 6001;
-const ID_REMOVE: usize = 6002;
-const ID_ADD_LABEL: usize = 6003;
-const ID_ADD_NAME: usize = 6004;
-const ID_ADD: usize = 6005;
-const ID_ADD_HINT: usize = 6006;
-const ID_EXCLUDED_LABEL: usize = 6007;
-const ID_OPEN_LABEL: usize = 6008;
-const ID_OPEN: usize = 6009;
-const ID_ADD_OPEN: usize = 6010;
+pub(super) const ID_FOLLOW: usize = 5000;
+pub(super) const ID_CHECK_UPDATES: usize = 5001;
+pub(super) const ID_VERBOSE: usize = 5002;
+pub(super) const ID_AUTOSTART: usize = 5003;
+pub(super) const ID_AUTOSTART_NOTE: usize = 5004;
+pub(super) const ID_RESET_ALL: usize = 5005;
+pub(super) const ID_RESET_NOTE: usize = 5006;
+pub(super) const ID_NUMBER: usize = 5100; // + field
+pub(super) const ID_NUMBER_LABEL: usize = 5200;
+pub(super) const ID_NUMBER_HINT: usize = 5300;
+pub(super) const ID_EXCEPTIONS_INTRO: usize = 6000;
+pub(super) const ID_EXCEPTIONS: usize = 6001;
+pub(super) const ID_REMOVE: usize = 6002;
+pub(super) const ID_ADD_LABEL: usize = 6003;
+pub(super) const ID_ADD_NAME: usize = 6004;
+pub(super) const ID_ADD: usize = 6005;
+pub(super) const ID_ADD_HINT: usize = 6006;
+pub(super) const ID_EXCLUDED_LABEL: usize = 6007;
+pub(super) const ID_OPEN_LABEL: usize = 6008;
+pub(super) const ID_OPEN: usize = 6009;
+pub(super) const ID_ADD_OPEN: usize = 6010;
 
-const ID_ABOUT_TITLE: usize = 7000;
-const ID_ABOUT_TEXT: usize = 7001;
-const ID_ABOUT_UPDATE: usize = 7002;
-const ID_ABOUT_PROJECT: usize = 7003;
-const ID_ABOUT_RELEASES: usize = 7004;
-const ID_ABOUT_NOTE: usize = 7005;
-const ID_HELP_TITLE: usize = 7006;
-const ID_HELP_TEXT: usize = 7007;
-const ID_ABOUT_LOGS: usize = 7008;
-const ID_ABOUT_ISSUE: usize = 7009;
-const ID_ABOUT_PATH: usize = 7010;
+pub(super) const ID_ABOUT_TITLE: usize = 7000;
+pub(super) const ID_ABOUT_TEXT: usize = 7001;
+pub(super) const ID_ABOUT_UPDATE: usize = 7002;
+pub(super) const ID_ABOUT_PROJECT: usize = 7003;
+pub(super) const ID_ABOUT_RELEASES: usize = 7004;
+pub(super) const ID_ABOUT_NOTE: usize = 7005;
+pub(super) const ID_HELP_TITLE: usize = 7006;
+pub(super) const ID_HELP_TEXT: usize = 7007;
+pub(super) const ID_ABOUT_LOGS: usize = 7008;
+pub(super) const ID_ABOUT_ISSUE: usize = 7009;
+pub(super) const ID_ABOUT_PATH: usize = 7010;
 
 pub(super) const ABOUT_PAGE: usize = 3;
 
@@ -199,8 +200,9 @@ struct Capturing {
 thread_local! {
     static WINDOW: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
     static FONT: Cell<Fonts> = const { Cell::new(Fonts::NONE) };
-    /// File names behind the entries of the list of open programs.
+    /// File names behind the entries of the two program lists.
     static OPEN_SHOWN: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    static EXCLUDED_SHOWN: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     static LAST_FOCUS: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
     static PROBLEMS: Cell<u32> = const { Cell::new(0) };
     static CAPTURE: RefCell<Option<Capturing>> = const { RefCell::new(None) };
@@ -243,12 +245,8 @@ pub(super) fn show_view(window: HWND, view: &View) {
     set_check(window, ID_FOLLOW, view.follow_mouse);
     set_check(window, ID_CHECK_UPDATES, view.check_updates);
     set_check(window, ID_VERBOSE, view.verbose_log);
-    set_check(window, ID_AUTOSTART, view.autostart == Some(true));
-    unsafe {
-        let _ = EnableWindow(control(window, ID_AUTOSTART), view.autostart.is_some());
-        let _ = EnableWindow(control(window, ID_NUMBER), view.follow_mouse);
-    }
-    set_text(window, ID_AUTOSTART_NOTE, if view.autostart.is_none() { "Only the installed version can start with Windows." } else { "" });
+    show_autostart(window, view.autostart);
+    unsafe { let _ = EnableWindow(control(window, ID_NUMBER), view.follow_mouse); }
     for (i, value) in view.numbers.iter().enumerate() { set_text(window, ID_NUMBER + i, value); }
 
     fill_lists(window, view);
@@ -266,30 +264,52 @@ pub(super) fn show_view(window: HWND, view: &View) {
     }
 }
 
-/// Fills a list box and keeps the selected entry, or the same position, selected.
-fn fill_list(list: HWND, entries: &[&str]) {
+/// The program behind the selected entry of a list.
+fn chosen(window: HWND, list: usize, shown: &'static LocalKey<RefCell<Vec<String>>>) -> Option<String> {
+    let index = unsafe { SendMessageW(control(window, list), LB_GETCURSEL, None, None).0 };
+    usize::try_from(index).ok().and_then(|i| shown.with(|s| s.borrow().get(i).cloned()))
+}
+
+/// Refills a list box. The chosen program stays chosen wherever it moved to; when it is gone,
+/// nothing is selected, so a button never acts on a program the user did not pick.
+fn fill_list(window: HWND, list: usize, shown: &'static LocalKey<RefCell<Vec<String>>>, entries: &[(&str, &str)]) {
+    let before = chosen(window, list, shown);
+    shown.with(|s| *s.borrow_mut() = entries.iter().map(|(program, _)| program.to_string()).collect());
+    let list = control(window, list);
     unsafe {
-        let selected = SendMessageW(list, LB_GETCURSEL, None, None).0;
         SendMessageW(list, LB_RESETCONTENT, None, None);
-        for entry in entries {
-            let text = wide(entry);
+        for (_, label) in entries {
+            let text = wide(label);
             SendMessageW(list, LB_ADDSTRING, None, Some(LPARAM(text.as_ptr() as isize)));
         }
-        if !entries.is_empty() {
-            let keep = (selected.max(0) as usize).min(entries.len() - 1);
-            SendMessageW(list, LB_SETCURSEL, Some(WPARAM(keep)), None);
-        }
+        let again = before.and_then(|b| entries.iter().position(|(program, _)| program.to_lowercase() == b.to_lowercase()));
+        if let Some(i) = again { SendMessageW(list, LB_SETCURSEL, Some(WPARAM(i)), None); }
     }
 }
 
 fn fill_lists(window: HWND, view: &View) {
-    fill_list(control(window, ID_EXCEPTIONS), &view.excluded.iter().map(String::as_str).collect::<Vec<_>>());
-    OPEN_SHOWN.with(|o| *o.borrow_mut() = view.open.iter().map(|(exe, _)| exe.clone()).collect());
-    fill_list(control(window, ID_OPEN), &view.open.iter().map(|(_, label)| label.as_str()).collect::<Vec<_>>());
-    unsafe {
-        let _ = EnableWindow(control(window, ID_REMOVE), !view.excluded.is_empty());
-        let _ = EnableWindow(control(window, ID_ADD_OPEN), !view.open.is_empty());
+    fill_list(window, ID_EXCEPTIONS, &EXCLUDED_SHOWN, &view.excluded.iter().map(|e| (e.as_str(), e.as_str())).collect::<Vec<_>>());
+    fill_list(window, ID_OPEN, &OPEN_SHOWN, &view.open.iter().map(|(exe, label)| (exe.as_str(), label.as_str())).collect::<Vec<_>>());
+    enable_list_buttons(window);
+}
+
+/// "Tile again" and "Don't tile it" need a selection. A button that loses the keyboard focus this
+/// way hands it to its list.
+fn enable_list_buttons(window: HWND) {
+    for (list, button) in [(ID_EXCEPTIONS, ID_REMOVE), (ID_OPEN, ID_ADD_OPEN)] {
+        let (list, button) = (control(window, list), control(window, button));
+        unsafe {
+            let on = SendMessageW(list, LB_GETCURSEL, None, None).0 >= 0;
+            if !on && GetFocus() == button { let _ = SetFocus(Some(list)); }
+            let _ = EnableWindow(button, on);
+        }
     }
+}
+
+fn show_autostart(window: HWND, autostart: Option<bool>) {
+    set_check(window, ID_AUTOSTART, autostart == Some(true));
+    unsafe { let _ = EnableWindow(control(window, ID_AUTOSTART), autostart.is_some()); }
+    set_text(window, ID_AUTOSTART_NOTE, if autostart.is_none() { "Only the installed version can start with Windows." } else { "" });
 }
 
 fn refresh(window: HWND) {
@@ -521,6 +541,20 @@ fn capture_progress(window: HWND) {
     refresh(window);
 }
 
+fn foreground() -> HWND {
+    #[cfg(test)]
+    if let Some(h) = crate::seam::with(|s| s.foreground) { return crate::platform::hwnd_of(h); }
+    unsafe { GetForegroundWindow() }
+}
+
+/// Hands one key to the hook as Windows would. A hidden desktop receives no real keyboard input.
+#[cfg(test)]
+pub(super) fn hook_key(vk: u32, down: bool) -> bool {
+    let info = KBDLLHOOKSTRUCT { vkCode: vk, ..Default::default() };
+    let message = if down { WM_KEYDOWN } else { WM_KEYUP };
+    unsafe { keyboard_hook(HC_ACTION as i32, WPARAM(message as usize), LPARAM(&info as *const _ as isize)) }.0 == 1
+}
+
 unsafe extern "system" fn keyboard_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let swallow = callback_guard(|| {
         if code != HC_ACTION as i32 { return false; }
@@ -529,7 +563,7 @@ unsafe extern "system" fn keyboard_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LR
         CAPTURE.with(|c| {
             let Ok(mut slot) = c.try_borrow_mut() else { return false };
             let Some(capturing) = slot.as_mut() else { return false };
-            if capturing.action.is_some() && unsafe { GetForegroundWindow() } != capturing.window { return false; }
+            if capturing.action.is_some() && foreground() != capturing.window { return false; }
             let (swallow, outcome) = capturing.capture.key(info.vkCode, down);
             if outcome.is_some() { capturing.outcome = outcome; }
             if outcome.is_some() || capturing.capture.finished() {
@@ -547,8 +581,7 @@ fn about(window: HWND, what: About) {
 
 /// "Don't tile it" for the program selected among the open ones.
 fn exclude_selected(window: HWND) {
-    let index = unsafe { SendMessageW(control(window, ID_OPEN), LB_GETCURSEL, None, None).0 };
-    let Some(exe) = usize::try_from(index).ok().and_then(|i| OPEN_SHOWN.with(|o| o.borrow().get(i).cloned())) else { return };
+    let Some(exe) = chosen(window, ID_OPEN, &OPEN_SHOWN) else { return };
     with_app(|app| app.set_excluded(&exe, true));
     refresh(window);
 }
@@ -585,9 +618,8 @@ fn command(window: HWND, id: usize) {
             refresh(window);
         }
         ID_REMOVE => {
-            let list = control(window, ID_EXCEPTIONS);
-            let index = unsafe { SendMessageW(list, LB_GETCURSEL, None, None).0 };
-            with_app(|app| if let Some(exe) = usize::try_from(index).ok().and_then(|i| app.cfg.excluded.get(i).cloned()) { app.set_excluded(&exe, false); });
+            // By name: the file may have changed since the list was filled.
+            if let Some(exe) = chosen(window, ID_EXCEPTIONS, &EXCLUDED_SHOWN) { with_app(|app| app.set_excluded(&exe, false)); }
             refresh(window);
         }
         ID_ADD => {
@@ -636,6 +668,8 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wp: WPARAM, lp: LP
             let (id, code) = (wp.0 & 0xFFFF, ((wp.0 >> 16) & 0xFFFF) as u32);
             if (ID_NUMBER..ID_NUMBER + NUMBERS.len()).contains(&id) {
                 if code == EN_KILLFOCUS { commit_numbers(window); }
+            } else if (id == ID_OPEN || id == ID_EXCEPTIONS) && code == LBN_SELCHANGE {
+                enable_list_buttons(window);
             } else if id == ID_OPEN && code == LBN_DBLCLK {
                 exclude_selected(window);
             } else if code == 0 {
@@ -656,10 +690,13 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wp: WPARAM, lp: LP
                 LAST_FOCUS.with(|f| f.set(unsafe { GetFocus() }));
                 stop_capture();
             } else {
-                // Programs opened or closed meanwhile.
-                if let Some(view) = with_app(|app| app.settings_view()) { fill_lists(window, &view); }
-                let last = LAST_FOCUS.with(Cell::get);
-                if !last.is_invalid() { unsafe { let _ = SetFocus(Some(last)); } }
+                // Programs opened or closed meanwhile, or autostart changed in the welcome window.
+                // The number fields keep what is typed into them.
+                if let Some(view) = with_app(|app| app.settings_view()) {
+                    fill_lists(window, &view);
+                    show_autostart(window, view.autostart);
+                }
+                ui::restore_focus(window, LAST_FOCUS.with(Cell::get), ID_TABS);
             }
             LRESULT(0)
         }

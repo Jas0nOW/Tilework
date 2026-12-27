@@ -119,19 +119,19 @@ pub(super) fn content(intro: Intro, bindings: &Bindings, statuses: &[Status; COU
     }
 }
 
-const ID_GOT_IT: usize = 2; // Esc
-const ID_OK: usize = 1; // Enter
-const ID_SETTINGS: usize = 100;
-const ID_AUTOSTART: usize = 101;
-const ID_AUTOSTART_NOTE: usize = 102;
-const ID_TITLE: usize = 110;
-const ID_LEAD: usize = 111;
-const ID_HEADING: usize = 112;
-const ID_LINE: usize = 120; // + line
-const ID_KEYS_HEADING: usize = 130;
-const ID_ACTION: usize = 140; // + row
-const ID_KEY: usize = 150; // + row
-const ID_TRAY: usize = 160;
+pub(super) const ID_GOT_IT: usize = 2; // Esc
+pub(super) const ID_OK: usize = 1; // Enter
+pub(super) const ID_SETTINGS: usize = 100;
+pub(super) const ID_AUTOSTART: usize = 101;
+pub(super) const ID_AUTOSTART_NOTE: usize = 102;
+pub(super) const ID_TITLE: usize = 110;
+pub(super) const ID_LEAD: usize = 111;
+pub(super) const ID_HEADING: usize = 112;
+pub(super) const ID_LINE: usize = 120; // + line
+pub(super) const ID_KEYS_HEADING: usize = 130;
+pub(super) const ID_ACTION: usize = 140; // + row
+pub(super) const ID_KEY: usize = 150; // + row
+pub(super) const ID_TRAY: usize = 160;
 
 /// Client size and every control of the window.
 pub(super) fn layout(dpi: u32) -> ((i32, i32), Vec<(usize, Rect)>) {
@@ -155,6 +155,7 @@ pub(super) fn layout(dpi: u32) -> ((i32, i32), Vec<(usize, Rect)>) {
 thread_local! {
     static WINDOW: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
     static FONT: Cell<Fonts> = const { Cell::new(Fonts::NONE) };
+    static LAST_FOCUS: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
 }
 
 impl<P: Win> App<P> {
@@ -304,9 +305,13 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wp: WPARAM, lp: LP
             }
             WM_CLOSE => { command(window, ID_GOT_IT); LRESULT(0) }
             WM_ACTIVATE => {
-                // Changed in the settings window or the tray menu meanwhile.
-                if wp.0 & 0xFFFF != WA_INACTIVE as usize
-                    && let Some(autostart) = with_app(|app| app.p.autostart()) { show_autostart(window, autostart); }
+                if wp.0 & 0xFFFF == WA_INACTIVE as usize {
+                    LAST_FOCUS.with(|f| f.set(unsafe { GetFocus() }));
+                } else {
+                    // Changed in the settings window or the tray menu meanwhile.
+                    if let Some(autostart) = with_app(|app| app.p.autostart()) { show_autostart(window, autostart); }
+                    ui::restore_focus(window, LAST_FOCUS.with(Cell::get), ID_GOT_IT);
+                }
                 LRESULT(0)
             }
             WM_DPICHANGED => unsafe {
@@ -317,6 +322,7 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, wp: WPARAM, lp: LP
             },
             WM_DESTROY => {
                 if WINDOW.with(Cell::get) == window { WINDOW.with(|w| w.set(HWND::default())); }
+                LAST_FOCUS.with(|f| f.set(HWND::default()));
                 ui::release_fonts(&FONT);
                 LRESULT(0)
             }

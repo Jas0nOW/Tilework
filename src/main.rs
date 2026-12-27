@@ -3,6 +3,8 @@ mod app;
 mod config;
 mod hotkeys;
 mod platform;
+#[cfg(test)]
+mod seam;
 pub mod setup;
 mod tree;
 mod update;

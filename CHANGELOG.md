@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Fix **Not tiled**: after the list of open programs changed, **Don't tile it** could act on a different program than the one chosen.
+- Fix the welcome window ignoring the keyboard after switching away and back.
+- Fix **Start with Windows** in the settings window not following a change made in the welcome window.
 - A welcome window on the first start (dragging, shortcuts, start with Windows); after an update a short "What's new" appears once. Both are in the tray menu under **Help and shortcuts...**.
 - The settings and welcome windows follow the light or dark mode of Windows.
 - The tray icon is grey and struck through while tiling is off on the current desktop.
